@@ -495,7 +495,25 @@ async fn oauth_21_pkce_dcr_refresh_and_replay_protection() {
     let missing_err: Value = revoke_missing.json().await.unwrap();
     assert_eq!(missing_err["error"], "invalid_request");
 
+    let access1_before_client_revoke = client
+        .post(format!("{}/mcp", srv.base_url))
+        .header("Authorization", format!("Bearer {access1}"))
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc": "2.0", "id": 22, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(access1_before_client_revoke.status(), 200);
+
     assert!(srv.auth.revoke_oauth_client(&client_id).unwrap());
+    let after_client_revoke = client
+        .post(format!("{}/mcp", srv.base_url))
+        .header("Authorization", format!("Bearer {access1}"))
+        .json(&json!({"jsonrpc": "2.0", "id": 23, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_client_revoke.status(), 401);
 }
 
 #[tokio::test]
