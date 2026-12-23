@@ -373,6 +373,21 @@ impl AuthStore {
         Ok(n1 + n2)
     }
 
+    pub fn revoke_token(&self, raw_token: &str) -> Result<(), AuthError> {
+        let token_hash = sha256_b64(raw_token);
+        let conn = self.conn.lock().map_err(|_| AuthError::LockPoisoned)?;
+        conn.execute(
+            "UPDATE tokens SET revoked = 1 WHERE token_hash = ?1 AND revoked = 0",
+            params![token_hash],
+        )?;
+        conn.execute(
+            "UPDATE refresh_tokens SET revoked = 1 WHERE token_hash = ?1 AND revoked = 0",
+            params![token_hash],
+        )?;
+        self.invalidate_token_cache();
+        Ok(())
+    }
+
     fn invalidate_token_cache(&self) {
         if let Ok(mut cache) = self.token_cache.write() {
             cache.clear();
@@ -950,6 +965,11 @@ pub struct TokenForm {
     pub resource: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct RevokeForm {
+    pub token: String,
+}
+
 /// Axum middleware enforcing Bearer token authentication for `/mcp` without blocking Tokio.
 pub async fn require_bearer(
     State(auth): State<AuthStore>,
@@ -984,7 +1004,7 @@ pub async fn require_bearer(
 }
 
 fn unauthorized_response(public_url: &str) -> Response {
-    let metadata_url = format!("{public_url}/.well-known/oauth-protected-resource");
+    let metadata_url = format!("{public_url}/.well-known/oauth-protected-resource/mcp");
     let header_val = format!("Bearer resource_metadata=\"{metadata_url}\"");
     let mut resp = (
         StatusCode::UNAUTHORIZED,
@@ -1001,6 +1021,13 @@ fn unauthorized_response(public_url: &str) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     resp
+}
+
+pub async fn domain_protected_resource_metadata(State(auth): State<AuthStore>) -> Response {
+    discovery_json(oauth::domain_protected_resource_metadata(
+        auth.public_url(),
+        &["brain"],
+    ))
 }
 
 pub async fn protected_resource_metadata(State(auth): State<AuthStore>) -> Response {
@@ -1020,7 +1047,15 @@ pub async fn authorization_server_metadata(State(auth): State<AuthStore>) -> Res
 }
 
 pub async fn poppy_metadata(State(auth): State<AuthStore>) -> Response {
-    discovery_json(oauth::poppy_metadata("InitMe", auth.public_url()))
+    discovery_json(oauth::poppy_metadata(
+        "InitMe",
+        auth.public_url(),
+        &[(
+            "brain",
+            "Search, read, and update your personal Markdown memory",
+            "reversible",
+        )],
+    ))
 }
 
 pub async fn mcp_server_card(State(auth): State<AuthStore>) -> Response {
@@ -1440,6 +1475,27 @@ pub async fn oauth_token(
             "internal token error",
         ),
     }
+}
+
+pub async fn oauth_revoke(
+    State(auth): State<AuthStore>,
+    form_result: Result<Form<RevokeForm>, FormRejection>,
+) -> Response {
+    let Ok(Form(form)) = form_result else {
+        return oauth_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "missing token parameter",
+        );
+    };
+    let token = form.token.trim().to_string();
+    if !token.is_empty() {
+        let _ = tokio::task::spawn_blocking(move || auth.revoke_token(&token)).await;
+    }
+    let mut resp = StatusCode::OK.into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 async fn verify_owner_passphrase(auth: &AuthStore, passphrase: String) -> Option<bool> {

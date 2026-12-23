@@ -125,12 +125,25 @@ async fn oauth_21_pkce_dcr_refresh_and_replay_protection() {
         .unwrap()
         .to_str()
         .unwrap();
-    assert!(www.contains("/.well-known/oauth-protected-resource"));
+    assert!(www.contains("/.well-known/oauth-protected-resource/mcp"));
 
     // 2. Metadata discovery.
-    let prm: Value = client
+    let domain_prm: Value = client
         .get(format!(
             "{}/.well-known/oauth-protected-resource",
+            srv.base_url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(domain_prm["resource"], srv.base_url);
+
+    let prm: Value = client
+        .get(format!(
+            "{}/.well-known/oauth-protected-resource/mcp",
             srv.base_url
         ))
         .send()
@@ -171,6 +184,7 @@ async fn oauth_21_pkce_dcr_refresh_and_replay_protection() {
         .json()
         .await
         .unwrap();
+    assert_eq!(poppy["protocol_version"], json!("1.0"));
     assert_eq!(poppy["apis"][0]["url"], format!("{}/mcp", srv.base_url));
 
     let llms = client

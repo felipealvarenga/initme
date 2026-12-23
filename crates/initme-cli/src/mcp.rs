@@ -17,9 +17,9 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::auth::{
-    AuthStore, CallerIdentity, authorization_server_metadata, llms_txt, mcp_server_card,
-    oauth_authorize_get, oauth_authorize_post, oauth_register, oauth_token, poppy_metadata,
-    protected_resource_metadata, require_bearer,
+    AuthStore, CallerIdentity, authorization_server_metadata, domain_protected_resource_metadata,
+    llms_txt, mcp_server_card, oauth_authorize_get, oauth_authorize_post, oauth_register,
+    oauth_revoke, oauth_token, poppy_metadata, protected_resource_metadata, require_bearer,
 };
 use crate::index::BrainIndex;
 
@@ -419,6 +419,7 @@ pub fn build_router(
             get(oauth_authorize_get).post(oauth_authorize_post),
         )
         .route("/oauth/token", post(oauth_token))
+        .route("/oauth/revoke", post(oauth_revoke))
         .layer(DefaultBodyLimit::max(OAUTH_MAX_BODY_BYTES))
         .with_state(auth.clone());
 
@@ -441,7 +442,7 @@ pub fn build_router(
         .route("/healthz", get(|| async { Json(serde_json::json!({"status": "ok"})) }))
         .route(
             "/.well-known/oauth-protected-resource",
-            get(protected_resource_metadata),
+            get(domain_protected_resource_metadata),
         )
         .route(
             "/.well-known/oauth-protected-resource/mcp",
