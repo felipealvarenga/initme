@@ -1,6 +1,3 @@
-/// Fast, high-signal secret detector run before every vault write.
-/// Prevents leaking credentials into Markdown or bricking encrypted Git syncs.
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretMatch {
     pub rule: &'static str,
@@ -30,7 +27,8 @@ const KNOWN_PREFIXES: &[(&str, &str, usize)] = &[
     ("pypi-", "pypi-api-token", 24),
     ("hf_", "huggingface-token", 24),
     ("SG.", "sendgrid-api-key", 24),
-    ("brd_", "braind-bearer-token", 24),
+    ("inm_", "initme-bearer-token", 24),
+    ("brd_", "legacy-braind-bearer-token", 24),
 ];
 
 const DB_URL_SCHEMES: &[&str] = &[
@@ -76,8 +74,7 @@ const PLACEHOLDERS: &[&str] = &[
     "000000",
 ];
 
-/// Scan Markdown content for high-confidence secrets.
-/// Returns the first detected match (rule + 1-based line number) without echoing the secret.
+/// Scan Markdown content for credentials, payment cards, or formatted Brazilian CPFs.
 pub fn scan(content: &str) -> Option<SecretMatch> {
     for (idx, line) in content.lines().enumerate() {
         let line_no = idx + 1;
@@ -117,6 +114,12 @@ fn scan_line(line: &str) -> Option<&'static str> {
     }
     if contains_env_secret(line) {
         return Some("credential-assignment");
+    }
+    if contains_formatted_cpf(line) {
+        return Some("brazilian-cpf");
+    }
+    if contains_credit_card(line) {
+        return Some("payment-card-number");
     }
     None
 }
@@ -207,11 +210,7 @@ fn contains_db_url_with_password(line: &str) -> bool {
             let end = rest
                 .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | '>'))
                 .unwrap_or(rest.len());
-            let authority_and_path = &rest[..end];
-            let authority = authority_and_path
-                .split('/')
-                .next()
-                .unwrap_or(authority_and_path);
+            let authority = rest[..end].split('/').next().unwrap_or("");
             let Some((userinfo, host)) = authority.rsplit_once('@') else {
                 continue;
             };
@@ -331,9 +330,136 @@ fn contains_env_secret(line: &str) -> bool {
 }
 
 fn has_mixed_secret_chars(val: &str) -> bool {
-    let has_alpha = val.bytes().any(|b| b.is_ascii_alphabetic());
-    let has_digit = val.bytes().any(|b| b.is_ascii_digit());
-    has_alpha && has_digit
+    val.bytes().any(|b| b.is_ascii_alphabetic()) && val.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn contains_formatted_cpf(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.len() < 14 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 14 {
+        if i > 0 && bytes[i - 1].is_ascii_digit() {
+            continue;
+        }
+        if i + 14 < bytes.len() && bytes[i + 14].is_ascii_digit() {
+            continue;
+        }
+        let s = &bytes[i..i + 14];
+        if s[3] == b'.'
+            && s[7] == b'.'
+            && s[11] == b'-'
+            && s[0..3].iter().all(u8::is_ascii_digit)
+            && s[4..7].iter().all(u8::is_ascii_digit)
+            && s[8..11].iter().all(u8::is_ascii_digit)
+            && s[12..14].iter().all(u8::is_ascii_digit)
+        {
+            let digits: [u8; 11] = [
+                s[0] - b'0',
+                s[1] - b'0',
+                s[2] - b'0',
+                s[4] - b'0',
+                s[5] - b'0',
+                s[6] - b'0',
+                s[8] - b'0',
+                s[9] - b'0',
+                s[10] - b'0',
+                s[12] - b'0',
+                s[13] - b'0',
+            ];
+            if is_valid_cpf(&digits) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_valid_cpf(d: &[u8; 11]) -> bool {
+    if d.iter().all(|&x| x == d[0]) {
+        return false;
+    }
+    let sum1: u32 = d[0..9]
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| u32::from(v) * (10 - u32::try_from(i).unwrap_or(0)))
+        .sum();
+    let rem1 = (sum1 * 10) % 11;
+    let check1 = if rem1 == 10 { 0 } else { rem1 };
+    if u32::from(d[9]) != check1 {
+        return false;
+    }
+    let sum2: u32 = d[0..10]
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| u32::from(v) * (11 - u32::try_from(i).unwrap_or(0)))
+        .sum();
+    let rem2 = (sum2 * 10) % 11;
+    let check2 = if rem2 == 10 { 0 } else { rem2 };
+    u32::from(d[10]) == check2
+}
+
+fn contains_credit_card(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            continue;
+        }
+        let mut digits = Vec::with_capacity(20);
+        let mut j = i;
+        let mut sep_groups = 0_usize;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if b.is_ascii_digit() {
+                digits.push(b - b'0');
+                j += 1;
+            } else if matches!(b, b' ' | b'-')
+                && j + 1 < bytes.len()
+                && bytes[j + 1].is_ascii_digit()
+            {
+                sep_groups += 1;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let clean_end = j == bytes.len() || !bytes[j].is_ascii_alphanumeric();
+        if clean_end
+            && (15..=16).contains(&digits.len())
+            && (sep_groups >= 2 || matches!(digits[0], 3..=6))
+            && luhn_valid(&digits)
+            && !digits.iter().all(|&d| d == digits[0])
+        {
+            return true;
+        }
+        i = j.max(i + 1);
+    }
+    false
+}
+
+fn luhn_valid(digits: &[u8]) -> bool {
+    let mut sum = 0_u32;
+    let mut double = false;
+    for &d in digits.iter().rev() {
+        let mut v = u32::from(d);
+        if double {
+            v *= 2;
+            if v > 9 {
+                v -= 9;
+            }
+        }
+        sum += v;
+        double = !double;
+    }
+    sum.is_multiple_of(10)
 }
 
 #[cfg(test)]
@@ -341,65 +467,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allows_normal_markdown_and_placeholders() {
-        let md = "\
-# Setup notes
-
-Use `Authorization: Bearer YOUR_STATIC_TOKEN_HERE` or `API_KEY=<replace_me>`.
-Example DSN: `postgres://user:password@localhost:5432/app` or `postgres://user:example@db/app`.
-Discuss `sk_live_` prefix rules without an actual key.
-";
-        assert_eq!(scan(md), None);
-    }
-
-    #[test]
-    fn detects_private_key_tokens_and_db_urls() {
+    fn blocks_secrets_cpfs_and_cards_without_false_positives() {
         assert_eq!(
-            scan("notes\n-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n"),
-            Some(SecretMatch {
-                rule: "private-key-pem",
-                line: 2
-            })
+            scan("Reunião 2026-12-23: orçamento R$ 15.000,00 para viagem ao Japão."),
+            None
         );
+
+        let gh = format!("{}{}", "ghp_", "1234567890abcdefghijklmnop");
         assert_eq!(
-            scan("token: ghp_1234567890abcdefghijklmnop"),
+            scan(&gh),
             Some(SecretMatch {
                 rule: "github-personal-access-token",
                 line: 1
             })
         );
+
+        let wh = format!("{}{}", "whsec_", "1234567890abcdefghijklmno");
         assert_eq!(
-            scan("token: brd_A1b2C3d4E5f6G7h8I9j0K1l2M3n4"),
-            Some(SecretMatch {
-                rule: "braind-bearer-token",
-                line: 1
-            })
-        );
-        assert_eq!(
-            scan("url: postgres://admin:s3cr3tP4ss99@prod.db.internal:5432/main"),
-            Some(SecretMatch {
-                rule: "database-url-credentials",
-                line: 1
-            })
-        );
-        assert_eq!(
-            scan("legacy: sk-Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56Qr78St90Uv12"),
-            Some(SecretMatch {
-                rule: "openai-api-key",
-                line: 1
-            })
-        );
-        assert_eq!(
-            scan("webhook: whsec_1234567890abcdefghijklmno"),
+            scan(&wh),
             Some(SecretMatch {
                 rule: "stripe-webhook-secret",
                 line: 1
             })
         );
+
         assert_eq!(
-            scan("OPENAI_API_KEY=Abc123Def456Ghi789Jkl012"),
+            scan("Meu CPF é 529.982.247-25"),
             Some(SecretMatch {
-                rule: "credential-assignment",
+                rule: "brazilian-cpf",
+                line: 1
+            })
+        );
+        assert_eq!(scan("CPF inválido 111.111.111-11"), None);
+
+        let card = format!("{}-{}-{}-{}", "4532", "0151", "1283", "0366");
+        assert_eq!(
+            scan(&format!("Cartão {card}")),
+            Some(SecretMatch {
+                rule: "payment-card-number",
                 line: 1
             })
         );

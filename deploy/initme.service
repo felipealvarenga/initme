@@ -1,24 +1,24 @@
 [Unit]
-Description=braind Markdown MCP daemon
+Description=initme Markdown MCP daemon
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=braind
-Group=braind
+User=initme
+Group=initme
 
-Environment=BRAIND_VAULT=/var/lib/braind/vault
-Environment=BRAIND_STATE=/var/lib/braind/state
-Environment=BRAIND_URL=https://brain.example.com
-Environment=BRAIND_BIND=127.0.0.1:8080
+Environment=INITME_VAULT=/var/lib/initme/vault
+Environment=INITME_STATE=/var/lib/initme/state
+Environment=INITME_URL=https://brain.example.com
+Environment=INITME_BIND=127.0.0.1:8080
 # Uncomment to expose only search and read tools:
-# Environment=BRAIND_READ_ONLY=true
+# Environment=INITME_READ_ONLY=true
 # Uncomment after pairing your OAuth apps (Grok, Claude, ChatGPT):
-# Environment=BRAIND_DISABLE_DCR=true
+# Environment=INITME_DISABLE_DCR=true
 Environment=RUST_LOG=info
 
-ExecStart=/usr/local/bin/braind serve
+ExecStart=/usr/local/bin/initme serve
 Restart=on-failure
 RestartSec=5
 
@@ -27,7 +27,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/braind/vault /var/lib/braind/state
+ReadWritePaths=/var/lib/initme/vault /var/lib/initme/state
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

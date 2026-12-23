@@ -96,7 +96,13 @@ impl BrainServer {
     }
 
     #[tool(
-        description = "Search the Markdown brain using BM25 full-text search plus 1-hop [[wikilink]] graph neighbors. Call with no query to get index.md and recent pages; pass include_top_content=true to get the top hit's content in one call."
+        description = "Search the Markdown memory using BM25 full-text search plus 1-hop [[wikilink]] graph neighbors. Call with no query to get index.md and recent pages; pass include_top_content=true to get the top hit's content in one call.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn search(
         &self,
@@ -126,7 +132,13 @@ impl BrainServer {
     }
 
     #[tool(
-        description = "Read a Markdown page by relative path, slug, or [[wikilink]]. Returns full content, sha256 (needed to safely overwrite via `write`), outbound [[wikilinks]], and backlinks."
+        description = "Read a Markdown page by relative path, slug, or [[wikilink]]. Returns full content, sha256 (needed to safely overwrite via `write`), outbound [[wikilinks]], and backlinks.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn read(
         &self,
@@ -146,7 +158,13 @@ impl BrainServer {
     }
 
     #[tool(
-        description = "Save a new note into the inbox as a dated Markdown file with frontmatter. Append-only and conflict-free; blocks secrets automatically."
+        description = "Save a new note into the inbox as a dated Markdown file with frontmatter. Append-only and conflict-free; blocks secrets automatically.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn capture(
         &self,
@@ -163,7 +181,7 @@ impl BrainServer {
                 .vault()
                 .capture(&args.title, &args.content, &tags, &source)?;
             if let Err(err) = index.upsert_single(&written.path, &written.content) {
-                tracing::warn!(path = %written.path, error = %err, "incremental index update failed after capture");
+                tracing::warn!(error = %err, "incremental index update failed after capture");
             }
             Ok::<_, crate::vault::VaultError>(written)
         })
@@ -174,9 +192,8 @@ impl BrainServer {
             Ok(written) => {
                 tracing::info!(
                     caller = %source_log,
-                    path = %written.path,
                     bytes = written.bytes,
-                    "brain capture saved"
+                    "memory capture saved"
                 );
                 json_tool_result(&serde_json::json!({
                     "path": written.path,
@@ -186,7 +203,7 @@ impl BrainServer {
                 }))
             }
             Err(err) => {
-                tracing::warn!(caller = %source_log, reason = %err, "brain capture rejected");
+                tracing::warn!(caller = %source_log, reason = %err, "memory capture rejected");
                 Ok(CallToolResult::error(vec![ContentBlock::text(
                     err.to_string(),
                 )]))
@@ -195,7 +212,13 @@ impl BrainServer {
     }
 
     #[tool(
-        description = "Create or atomically update a Markdown page in the vault. Overwriting an existing page requires expected_sha256 from `read` to prevent clobbering concurrent edits. Never deletes files; blocks secrets."
+        description = "Create or atomically update a Markdown page in the vault. Overwriting an existing page requires expected_sha256 from `read` to prevent clobbering concurrent edits. Never deletes files; blocks secrets.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn write(
         &self,
@@ -203,7 +226,6 @@ impl BrainServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let source_log = caller_label(&ctx);
-        let path_log = args.path.clone();
         let index = Arc::clone(&self.index);
         let res = tokio::task::spawn_blocking(move || {
             let written = index.vault().write_markdown(
@@ -212,7 +234,7 @@ impl BrainServer {
                 args.expected_sha256.as_deref(),
             )?;
             if let Err(err) = index.upsert_single(&written.path, &written.content) {
-                tracing::warn!(path = %written.path, error = %err, "incremental index update failed after write");
+                tracing::warn!(error = %err, "incremental index update failed after write");
             }
             Ok::<_, crate::vault::VaultError>(written)
         })
@@ -223,10 +245,9 @@ impl BrainServer {
             Ok(written) => {
                 tracing::info!(
                     caller = %source_log,
-                    path = %written.path,
                     created = written.created,
                     bytes = written.bytes,
-                    "brain page written"
+                    "memory page written"
                 );
                 json_tool_result(&serde_json::json!({
                     "path": written.path,
@@ -238,9 +259,8 @@ impl BrainServer {
             Err(err) => {
                 tracing::warn!(
                     caller = %source_log,
-                    path = %path_log,
                     reason = %err,
-                    "brain write rejected"
+                    "memory write rejected"
                 );
                 Ok(CallToolResult::error(vec![ContentBlock::text(
                     err.to_string(),
@@ -250,7 +270,13 @@ impl BrainServer {
     }
 
     #[tool(
-        description = "Surgically edit an existing Markdown page by replacing one exact unique `old_text` snippet with `new_text`. Requires `expected_sha256` from `read`. Preferred over `write` for partial updates; blocks secrets."
+        description = "Surgically edit an existing Markdown page by replacing one exact unique `old_text` snippet with `new_text`. Requires `expected_sha256` from `read`. Preferred over `write` for partial updates; blocks secrets.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
     )]
     async fn edit(
         &self,
@@ -258,7 +284,6 @@ impl BrainServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let source_log = caller_label(&ctx);
-        let path_log = args.path.clone();
         let index = Arc::clone(&self.index);
         let res = tokio::task::spawn_blocking(move || {
             let written = index.vault().edit_markdown(
@@ -268,7 +293,7 @@ impl BrainServer {
                 &args.new_text,
             )?;
             if let Err(err) = index.upsert_single(&written.path, &written.content) {
-                tracing::warn!(path = %written.path, error = %err, "incremental index update failed after edit");
+                tracing::warn!(error = %err, "incremental index update failed after edit");
             }
             Ok::<_, crate::vault::VaultError>(written)
         })
@@ -279,9 +304,8 @@ impl BrainServer {
             Ok(written) => {
                 tracing::info!(
                     caller = %source_log,
-                    path = %written.path,
                     bytes = written.bytes,
-                    "brain page edited"
+                    "memory page edited"
                 );
                 json_tool_result(&serde_json::json!({
                     "path": written.path,
@@ -292,9 +316,8 @@ impl BrainServer {
             Err(err) => {
                 tracing::warn!(
                     caller = %source_log,
-                    path = %path_log,
                     reason = %err,
-                    "brain edit rejected"
+                    "memory edit rejected"
                 );
                 Ok(CallToolResult::error(vec![ContentBlock::text(
                     err.to_string(),
@@ -304,14 +327,36 @@ impl BrainServer {
     }
 }
 
-#[allow(clippy::unused_async_trait_impl)]
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for BrainServer {
     fn get_info(&self) -> ServerConfig {
         let instructions = self.index.vault().load_instructions();
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("braind", env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new("initme", env!("CARGO_PKG_VERSION")))
             .with_instructions(instructions)
+    }
+
+    fn list_tools(
+        &self,
+        request: Option<rmcp::model::PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<rmcp::model::ListToolsResult, rmcp::ErrorData>>
+    + Send
+    + '_ {
+        let result = rmcp::handler::server::common::reject_cursor(request.as_ref()).map(|()| {
+            let supports_cache_hints = context
+                .protocol_version()
+                .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+            rmcp::model::ListToolsResult {
+                result_type: Some(rmcp::model::ResultType::COMPLETE),
+                tools: self.tool_router.list_all(),
+                meta: None,
+                next_cursor: None,
+                ttl_ms: supports_cache_hints.then_some(0),
+                cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+            }
+        });
+        std::future::ready(result)
     }
 }
 
@@ -385,7 +430,7 @@ pub fn build_router(
                 let base = root_auth.public_url().to_string();
                 async move {
                     Json(serde_json::json!({
-                        "name": "braind",
+                        "name": "initme",
                         "mcp_endpoint": format!("{base}/mcp"),
                         "oauth_resource_metadata": format!("{base}/.well-known/oauth-protected-resource"),
                     }))

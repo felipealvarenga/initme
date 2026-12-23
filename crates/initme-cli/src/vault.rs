@@ -1,22 +1,23 @@
-use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use initme_core::secrets;
 use jiff::ZonedDateTime;
 use rand::Rng;
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::secrets;
+pub use initme_core::markdown::{
+    ParsedMarkdown, parse_markdown, sha256_hex, slug_from_path, slugify, truncate_utf8, yaml_scalar,
+};
+pub use initme_core::query::INDEX_CANDIDATES;
 
 /// Maximum single Markdown payload accepted on write or indexing (1 MiB).
 pub const MAX_WRITE_BYTES: usize = 1_048_576;
 
-const STAGING_DIR: &str = ".braind-tmp";
+const STAGING_DIR: &str = ".initme-tmp";
 const SCHEMA_CANDIDATES: &[&str] = &["wiki/SCHEMA.md", "SCHEMA.md", "BRAIN.md"];
-pub const INDEX_CANDIDATES: &[&str] = &["wiki/index.md", "index.md"];
 
 /// Directories ignored during indexing and forbidden for writes.
 pub const IGNORED_DIRS: &[&str] = &[
@@ -24,6 +25,7 @@ pub const IGNORED_DIRS: &[&str] = &[
     ".obsidian",
     ".brain",
     ".memory",
+    ".initme",
     STAGING_DIR,
     "node_modules",
     "target",
@@ -84,16 +86,6 @@ pub struct WriteResult {
     pub created: bool,
     pub bytes: usize,
     pub content: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct ParsedMarkdown {
-    pub title: String,
-    pub aliases: Vec<String>,
-    pub tags: Vec<String>,
-    pub headings: Vec<String>,
-    pub wikilinks: Vec<String>,
-    pub body: String,
 }
 
 impl Vault {
@@ -169,7 +161,7 @@ impl Vault {
                             "access to '{s}' is forbidden"
                         )));
                     }
-                    if s.starts_with(".braind-tmp-") {
+                    if s.starts_with(".initme-tmp-") {
                         return Err(VaultError::InvalidPath("reserved temp filename".into()));
                     }
                     clean.push(part);
@@ -525,18 +517,18 @@ impl Vault {
 
         let base = if self.read_only {
             "\
-You are connected to the owner's personal Markdown brain via braind (read-only mode).
+You are connected to the owner's personal Markdown memory via InitMe (read-only mode).
 Workflow:
 1. Call `search` first (pass an empty query to view index.md and recent files, or pass keywords / `tag` for BM25 + wikilink graph results; set `include_top_content: true` when you want the top hit's full page in one round trip).
 2. Call `read` with a path, slug, alias, or [[wikilink]] to get full Markdown and backlinks."
         } else {
             "\
-You are connected to the owner's personal Markdown brain via braind.
+You are connected to the owner's personal Markdown memory via InitMe.
 Workflow:
 1. Call `search` first (pass an empty query to view index.md and recent files, or pass keywords / `tag` for BM25 + wikilink graph results; set `include_top_content: true` when you want the top hit's full page in one round trip).
 2. Call `read` with a path, slug, alias, or [[wikilink]] to get full Markdown, backlinks, and the current `sha256` hash.
 3. For new notes, ideas, or raw captures, call `capture` (creates a dated file in the inbox safely without overwriting anything).
-4. To update part of an existing page, prefer `edit` (exact unique match + `expected_sha256`). To create a new page or replace an entire file, call `write`. Never write secrets, tokens, or credentials."
+4. To update part of an existing page, prefer `edit` (exact unique match + `expected_sha256`). To create a new page or replace an entire file, call `write`. Never write secrets, tokens, CPFs, or credentials."
         };
 
         match schema_excerpt {
@@ -550,12 +542,6 @@ pub fn is_ignored_dir(name: &str) -> bool {
     IGNORED_DIRS.contains(&name)
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
-
 pub fn path_to_slash(path: &Path) -> String {
     path.components()
         .filter_map(|c| match c {
@@ -564,316 +550,6 @@ pub fn path_to_slash(path: &Path) -> String {
         })
         .collect::<Vec<_>>()
         .join("/")
-}
-
-pub fn slug_from_path(rel_path: &str) -> String {
-    let file_stem = Path::new(rel_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(rel_path);
-    slugify(file_stem)
-}
-
-pub fn slugify(input: &str) -> String {
-    let mut out = String::with_capacity(input.len().min(80));
-    let mut last_dash = true;
-    for ch in input.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if ch.is_alphanumeric() {
-            for lower in ch.to_lowercase() {
-                out.push(lower);
-            }
-            last_dash = false;
-        } else if !last_dash {
-            out.push('-');
-            last_dash = true;
-        }
-        if out.len() >= 80 {
-            break;
-        }
-    }
-    let trimmed = out.trim_matches('-');
-    if trimmed.is_empty() {
-        "note".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-pub fn parse_markdown(rel_path: &str, content: &str) -> ParsedMarkdown {
-    let (fm_title, aliases, mut tags, body_slice) = split_frontmatter(content);
-
-    let mut headings = Vec::new();
-    let mut h1_title: Option<String> = None;
-    let mut links = BTreeSet::new();
-    let mut inline_tags = BTreeSet::new();
-    let mut in_fence = false;
-
-    for line in body_slice.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix('#') {
-            let hashes = 1 + rest.bytes().take_while(|&b| b == b'#').count();
-            let after = &trimmed[hashes..];
-            if after.starts_with(' ') {
-                let heading = after.trim().to_string();
-                if !heading.is_empty() {
-                    if hashes == 1 && h1_title.is_none() {
-                        h1_title = Some(heading.clone());
-                    }
-                    headings.push(heading);
-                }
-            }
-        }
-        extract_wikilinks(line, &mut links);
-        extract_inline_tags(line, &mut inline_tags);
-    }
-
-    for tag in inline_tags {
-        if !tags
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(&tag))
-        {
-            tags.push(tag);
-        }
-    }
-
-    let fallback_title = Path::new(rel_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(rel_path)
-        .to_string();
-
-    let title = fm_title.or(h1_title).unwrap_or(fallback_title);
-
-    ParsedMarkdown {
-        title,
-        aliases,
-        tags,
-        headings,
-        wikilinks: links.into_iter().collect(),
-        body: body_slice.to_string(),
-    }
-}
-
-#[derive(Clone, Copy)]
-enum YamlListField {
-    None,
-    Tags,
-    Aliases,
-}
-
-fn split_frontmatter(content: &str) -> (Option<String>, Vec<String>, Vec<String>, &str) {
-    let Some(rest) = content
-        .strip_prefix("---\n")
-        .or_else(|| content.strip_prefix("---\r\n"))
-    else {
-        return (None, Vec::new(), Vec::new(), content);
-    };
-
-    let mut fm_end = None;
-    let mut offset = 0;
-    for line in rest.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed == "---" {
-            fm_end = Some((offset, offset + line.len()));
-            break;
-        }
-        offset += line.len();
-    }
-
-    let Some((yaml_end, body_start)) = fm_end else {
-        return (None, Vec::new(), Vec::new(), content);
-    };
-    let yaml = &rest[..yaml_end];
-    let body = &rest[body_start..];
-
-    let mut title = None;
-    let mut aliases = Vec::new();
-    let mut tags = Vec::new();
-    let mut active_list = YamlListField::None;
-
-    for line in yaml.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if !matches!(active_list, YamlListField::None) {
-            if let Some(item) = trimmed.strip_prefix("- ") {
-                let value = unquote_yaml(item.trim());
-                if !value.is_empty() {
-                    match active_list {
-                        YamlListField::Tags => push_tag(&mut tags, &value),
-                        YamlListField::Aliases => aliases.push(value),
-                        YamlListField::None => {}
-                    }
-                }
-                continue;
-            }
-            if !line.starts_with(' ') && !line.starts_with('\t') {
-                active_list = YamlListField::None;
-            }
-        }
-        let Some((key, raw_val)) = trimmed.split_once(':') else {
-            continue;
-        };
-        let key = key.trim();
-        let val = raw_val.trim();
-        match key {
-            "title" => {
-                let t = unquote_yaml(val);
-                if !t.is_empty() {
-                    title = Some(t);
-                }
-            }
-            "tags" | "tag" => {
-                if val.is_empty() {
-                    active_list = YamlListField::Tags;
-                } else {
-                    for item in parse_yaml_inline_list(val) {
-                        push_tag(&mut tags, &item);
-                    }
-                }
-            }
-            "aliases" | "alias" => {
-                if val.is_empty() {
-                    active_list = YamlListField::Aliases;
-                } else {
-                    aliases.extend(parse_yaml_inline_list(val));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    (title, aliases, tags, body)
-}
-
-fn parse_yaml_inline_list(val: &str) -> Vec<String> {
-    if let Some(inner) = val.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
-        inner
-            .split(',')
-            .map(|part| unquote_yaml(part.trim()))
-            .filter(|s| !s.is_empty())
-            .collect()
-    } else {
-        let single = unquote_yaml(val);
-        if single.is_empty() {
-            Vec::new()
-        } else {
-            vec![single]
-        }
-    }
-}
-
-fn push_tag(tags: &mut Vec<String>, raw: &str) {
-    let clean = raw.trim().trim_start_matches('#');
-    if !clean.is_empty() && !tags.iter().any(|t| t.eq_ignore_ascii_case(clean)) {
-        tags.push(clean.to_string());
-    }
-}
-
-fn extract_inline_tags(line: &str, out: &mut BTreeSet<String>) {
-    let mut in_code = false;
-    let chars: Vec<(usize, char)> = line.char_indices().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let (byte_idx, ch) = chars[i];
-        if ch == '`' {
-            in_code = !in_code;
-            i += 1;
-            continue;
-        }
-        if in_code || ch != '#' {
-            i += 1;
-            continue;
-        }
-        let valid_before = i == 0
-            || matches!(
-                chars[i - 1].1,
-                ' ' | '\t' | '(' | '[' | '{' | ',' | ';' | ':'
-            );
-        if !valid_before {
-            i += 1;
-            continue;
-        }
-        let Some(&(_, first)) = chars.get(i + 1) else {
-            break;
-        };
-        if !first.is_alphabetic() {
-            i += 1;
-            continue;
-        }
-        let start = byte_idx + ch.len_utf8();
-        let mut j = i + 1;
-        while let Some(&(_, c)) = chars.get(j) {
-            if c.is_alphanumeric() || matches!(c, '_' | '-' | '/') {
-                j += 1;
-            } else {
-                break;
-            }
-        }
-        let end = chars.get(j).map_or(line.len(), |&(b, _)| b);
-        let tag = line[start..end].trim_end_matches('/');
-        if !tag.is_empty() {
-            out.insert(tag.to_string());
-        }
-        i = j;
-    }
-}
-
-fn unquote_yaml(val: &str) -> String {
-    let trimmed = val.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        trimmed[1..trimmed.len() - 1].to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn yaml_scalar(val: &str) -> String {
-    let escaped = val
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace(['\r', '\n'], " ");
-    format!("\"{escaped}\"")
-}
-
-fn extract_wikilinks(line: &str, out: &mut BTreeSet<String>) {
-    let mut rest = line;
-    while let Some(start) = rest.find("[[") {
-        let after = &rest[start + 2..];
-        let Some(end) = after.find("]]") else {
-            break;
-        };
-        let inner = &after[..end];
-        rest = &after[end + 2..];
-        let target = inner
-            .split('|')
-            .next()
-            .unwrap_or("")
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .trim();
-        if !target.is_empty() && !target.contains('\n') {
-            let slug = slug_from_path(target);
-            if !slug.is_empty() {
-                out.insert(slug);
-            }
-        }
-    }
 }
 
 fn normalize_relative_dir(path: &Path) -> Result<PathBuf, VaultError> {
@@ -901,17 +577,6 @@ fn normalize_relative_dir(path: &Path) -> Result<PathBuf, VaultError> {
         return Err(VaultError::InvalidPath("inbox path cannot be empty".into()));
     }
     Ok(clean)
-}
-
-pub fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}\n\n[truncated]", &s[..end])
 }
 
 #[cfg(test)]
@@ -1017,7 +682,7 @@ Links to [[shared-agent-memory]] and [[concepts/karpathy-llm-wiki|Wiki]] and [[f
             Err(VaultError::InvalidPath(_))
         ));
         assert!(matches!(
-            vault.write_markdown(".braind-tmp/a.md", "hi", None),
+            vault.write_markdown(".initme-tmp/a.md", "hi", None),
             Err(VaultError::InvalidPath(_))
         ));
         assert!(matches!(

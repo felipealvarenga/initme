@@ -1,3 +1,3 @@
 {$DOMAIN:brain.example.com} {
-    reverse_proxy {$BRAIND_UPSTREAM:127.0.0.1:8080}
+    reverse_proxy {$INITME_UPSTREAM:127.0.0.1:8080}
 }

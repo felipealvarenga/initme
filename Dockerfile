@@ -4,37 +4,39 @@ FROM rust:1-bookworm AS builder
 
 WORKDIR /src
 
-# Cache dependency compilation separately from application source.
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src \
-    && printf 'fn main() {}\n' > src/main.rs \
-    && printf '' > src/lib.rs \
-    && cargo build --release --locked \
-    && rm -rf src
+COPY crates/initme-core/Cargo.toml crates/initme-core/Cargo.toml
+COPY crates/initme-cli/Cargo.toml crates/initme-cli/Cargo.toml
+RUN mkdir -p crates/initme-core/src crates/initme-cli/src \
+    && printf '' > crates/initme-core/src/lib.rs \
+    && printf 'fn main() {}\n' > crates/initme-cli/src/main.rs \
+    && printf '' > crates/initme-cli/src/lib.rs \
+    && cargo build --release --locked -p initme-cli \
+    && rm -rf crates/initme-core/src crates/initme-cli/src
 
-COPY src ./src
-RUN touch src/main.rs src/lib.rs \
-    && cargo build --release --locked
+COPY crates ./crates
+RUN touch crates/initme-core/src/lib.rs crates/initme-cli/src/lib.rs crates/initme-cli/src/main.rs \
+    && cargo build --release --locked -p initme-cli
 
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 10001 braind \
-    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin braind \
+    && groupadd --gid 10001 initme \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin initme \
     && mkdir -p /vault /state \
-    && chown -R braind:braind /vault /state
+    && chown -R initme:initme /vault /state
 
-COPY --from=builder /src/target/release/braind /usr/local/bin/braind
+COPY --from=builder /src/target/release/initme /usr/local/bin/initme
 
-USER braind
+USER initme
 
-ENV BRAIND_VAULT=/vault \
-    BRAIND_STATE=/state \
-    BRAIND_BIND=0.0.0.0:8080
+ENV INITME_VAULT=/vault \
+    INITME_STATE=/state \
+    INITME_BIND=0.0.0.0:8080
 
 EXPOSE 8080
 
-ENTRYPOINT ["braind"]
+ENTRYPOINT ["initme"]
 CMD ["serve"]

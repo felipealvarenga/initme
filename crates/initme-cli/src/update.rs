@@ -11,7 +11,7 @@ use thiserror::Error;
 
 use crate::vault::sha256_hex;
 
-const REPO: &str = "felipealvarenga/braind";
+const REPO: &str = "felipealvarenga/initme";
 const MAX_RELEASE_BYTES: usize = 50 * 1024 * 1024;
 const MAX_SUMS_BYTES: usize = 64 * 1024;
 
@@ -40,7 +40,7 @@ pub enum UpdateError {
         expected: String,
         actual: String,
     },
-    #[error("binary 'braind' not found inside release archive")]
+    #[error("binary 'initme' not found inside release archive")]
     MissingBinary,
     #[error("permission denied writing to {}; retry with sudo", path.display())]
     PermissionDenied { path: PathBuf },
@@ -78,7 +78,7 @@ pub async fn run_update(
     let current = env!("CARGO_PKG_VERSION").to_string();
 
     let client = reqwest::Client::builder()
-        .user_agent(format!("braind/{current}"))
+        .user_agent(format!("initme/{current}"))
         .build()?;
 
     let tag = match requested_version {
@@ -98,7 +98,7 @@ pub async fn run_update(
         });
     }
 
-    let asset = format!("braind-{tag}-{target}.tar.gz");
+    let asset = format!("initme-{tag}-{target}.tar.gz");
     let base = format!("https://github.com/{REPO}/releases/download/{tag}");
     let sums_url = format!("{base}/SHA256SUMS.txt");
     let asset_url = format!("{base}/{asset}");
@@ -131,8 +131,8 @@ pub async fn run_update(
 
 fn current_target() -> Result<&'static str, UpdateError> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
-        ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-musl"),
+        ("linux", "aarch64") => Ok("aarch64-unknown-linux-musl"),
         ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
         ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
         (os, arch) => Err(UpdateError::UnsupportedPlatform { os, arch }),
@@ -222,11 +222,11 @@ fn extract_binary_from_tarball(tarball: &[u8]) -> Result<Vec<u8>, UpdateError> {
             continue;
         }
         let path = entry.path()?;
-        let is_braind = path
+        let is_initme = path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n == "braind");
-        if !is_braind {
+            .is_some_and(|n| n == "initme");
+        if !is_initme {
             continue;
         }
         let mut buf = Vec::new();
@@ -249,7 +249,7 @@ fn atomic_replace_executable(exe_path: &Path, bytes: &[u8]) -> Result<(), Update
 
     let mut nonce = [0_u8; 8];
     rand::rng().fill_bytes(&mut nonce);
-    let tmp_path = parent.join(format!(".braind-update-{}", hex::encode(nonce)));
+    let tmp_path = parent.join(format!(".initme-update-{}", hex::encode(nonce)));
 
     let write_res = (|| -> Result<(), io::Error> {
         let mut file = File::create(&tmp_path)?;
@@ -326,21 +326,21 @@ mod tests {
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         {
             let mut builder = tar::Builder::new(&mut gz);
-            let payload = b"#!/bin/sh\necho braind-test\n";
+            let payload = b"#!/bin/sh\necho initme-test\n";
             let mut header = tar::Header::new_gnu();
             header.set_size(u64::try_from(payload.len())?);
             header.set_mode(0o755);
             header.set_cksum();
             builder.append_data(
                 &mut header,
-                "braind-v0.1.4-x86_64-unknown-linux-gnu/braind",
+                "initme-v0.2.0-x86_64-unknown-linux-musl/initme",
                 &payload[..],
             )?;
             builder.finish()?;
         }
         let tarball = gz.finish()?;
         let extracted = extract_binary_from_tarball(&tarball)?;
-        assert_eq!(extracted, b"#!/bin/sh\necho braind-test\n");
+        assert_eq!(extracted, b"#!/bin/sh\necho initme-test\n");
         Ok(())
     }
 

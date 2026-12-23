@@ -11,10 +11,10 @@ use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use braind::auth::{AuthStore, sha256_b64};
-use braind::index::BrainIndex;
-use braind::mcp::build_router;
-use braind::vault::Vault;
+use initme_cli::auth::{AuthStore, sha256_b64};
+use initme_cli::index::BrainIndex;
+use initme_cli::mcp::build_router;
+use initme_cli::vault::Vault;
 
 struct TestServer {
     _tmp: TempDir,
@@ -337,7 +337,7 @@ async fn oauth_21_pkce_dcr_refresh_and_replay_protection() {
         }),
     )
     .await;
-    assert_eq!(init["result"]["serverInfo"]["name"], "braind");
+    assert_eq!(init["result"]["serverInfo"]["name"], "initme");
     assert!(
         init["result"]["instructions"]
             .as_str()

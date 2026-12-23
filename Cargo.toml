@@ -1,65 +1,22 @@
-[package]
-name = "braind"
-version = "0.1.6"
+[workspace]
+resolver = "3"
+members = [
+  "crates/initme-core",
+  "crates/initme-cli",
+]
+
+[workspace.package]
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
-description = "Connect Claude, ChatGPT, Grok, and coding agents to your Obsidian vault or Markdown notes. Self-hosted MCP server with built-in OAuth 2.1 in one Rust binary."
 license = "MIT"
-readme = "README.md"
-repository = "https://github.com/felipealvarenga/braind"
-documentation = "https://github.com/felipealvarenga/braind#readme"
-keywords = ["mcp", "markdown", "knowledge-base", "obsidian", "second-brain"]
-categories = ["command-line-utilities", "web-programming::http-server"]
-exclude = [".github/", "deploy/", "examples/", "Dockerfile", ".dockerignore", "install.sh"]
+repository = "https://github.com/felipealvarenga/initme"
+homepage = "https://initme.com"
 
-[dependencies]
-argon2 = "0.6"
-axum = "0.8"
-base64 = "0.23"
-clap = { version = "4.6", features = ["derive", "env"] }
-flate2 = "1"
-hex = "0.4"
-http = "1"
-jiff = "1.1"
-rand = "0.10"
-reqwest = { version = "0.13", features = ["json"] }
-rmcp = { version = "3.13", features = [
-  "server",
-  "macros",
-  "transport-streamable-http-server",
-  "transport-io",
-  "schemars",
-] }
-rpassword = "7.5"
-rusqlite = { version = "0.44", features = ["bundled"] }
-schemars = "1.2"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-sha2 = "0.11"
-subtle = "2.6"
-tar = "0.4"
-thiserror = "2"
-tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "signal", "net", "io-std", "sync", "time"] }
-tokio-util = "0.7"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-url = "2.5"
-walkdir = "3.1"
-
-[dev-dependencies]
-reqwest = { version = "0.13", features = ["json", "query", "form"] }
-tempfile = "3.27"
-
-[profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 1
-strip = true
-
-[lints.rust]
+[workspace.lints.rust]
 unsafe_code = "forbid"
 
-[lints.clippy]
+[workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 unwrap_used = "deny"
@@ -70,3 +27,9 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 must_use_candidate = "allow"
 struct_excessive_bools = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

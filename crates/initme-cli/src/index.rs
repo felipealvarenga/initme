@@ -9,21 +9,18 @@ use serde::Serialize;
 use thiserror::Error;
 use walkdir::WalkDir;
 
+use initme_core::query::{
+    GRAPH_NOISE_SLUGS, build_fts_query, escape_like, extract_query_tokens, strip_wikilink_syntax,
+};
+
 use crate::vault::{
     INDEX_CANDIDATES, MAX_WRITE_BYTES, ReadResult, Vault, VaultError, is_ignored_dir,
     parse_markdown, path_to_slash, sha256_hex, slug_from_path, slugify, truncate_utf8,
 };
 
-const STOPWORDS: &[&str] = &[
-    "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does", "for", "from", "how",
-    "in", "into", "is", "it", "my", "of", "on", "or", "our", "that", "the", "this", "to", "what",
-    "when", "where", "which", "who", "why", "with", "work", "works",
-];
-
 const SYNC_TTL: Duration = Duration::from_secs(1);
 const MAX_OVERVIEW_INDEX_BYTES: usize = 12_000;
 const MAX_TOP_CONTENT_BYTES: usize = 8_000;
-const GRAPH_NOISE_SLUGS: &[&str] = &["index", "schema", "log"];
 
 #[derive(Debug, Error)]
 pub enum IndexError {
@@ -563,7 +560,7 @@ fn scan_vault_changes(
             if entry.file_type().is_dir() && is_ignored_dir(&name) {
                 return false;
             }
-            !name.starts_with(".braind-tmp-")
+            !name.starts_with(".initme-tmp-")
         });
 
     for entry in walker.flatten() {
@@ -686,74 +683,11 @@ fn apply_index_changes(
     tx.commit()
 }
 
-fn strip_wikilink_syntax(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    let inner = trimmed
-        .strip_prefix("[[")
-        .and_then(|s| s.strip_suffix("]]"))
-        .unwrap_or(trimmed);
-    inner
-        .split('|')
-        .next()
-        .unwrap_or("")
-        .split('#')
-        .next()
-        .unwrap_or("")
-        .trim()
-}
-
 fn system_time_nanos(modified: Option<SystemTime>) -> i64 {
     modified
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .and_then(|d| i64::try_from(d.as_nanos()).ok())
         .unwrap_or(0)
-}
-
-fn extract_query_tokens(query: &str) -> Vec<String> {
-    let mut raw = Vec::new();
-    let mut current = String::new();
-    for ch in query.chars() {
-        if ch.is_alphanumeric() {
-            for lower in ch.to_lowercase() {
-                current.push(lower);
-            }
-        } else if !current.is_empty() {
-            raw.push(std::mem::take(&mut current));
-        }
-    }
-    if !current.is_empty() {
-        raw.push(current);
-    }
-
-    let filtered: Vec<String> = raw
-        .iter()
-        .filter(|tok| !STOPWORDS.contains(&tok.as_str()))
-        .cloned()
-        .collect();
-    let mut tokens = if filtered.is_empty() { raw } else { filtered };
-    tokens.truncate(16);
-    tokens
-}
-
-fn build_fts_query(tokens: &[String], op: &str) -> String {
-    tokens
-        .iter()
-        .map(|tok| {
-            let escaped = tok.replace('"', "");
-            if escaped.len() >= 3 {
-                format!("\"{escaped}\"*")
-            } else {
-                format!("\"{escaped}\"")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(op)
-}
-
-fn escape_like(raw: &str) -> String {
-    raw.replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
 }
 
 fn run_fts_query(

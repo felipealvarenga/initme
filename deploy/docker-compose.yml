@@ -1,37 +1,37 @@
 services:
-  braind:
-    image: ghcr.io/felipealvarenga/braind:latest
+  initme:
+    image: ghcr.io/felipealvarenga/initme:latest
     restart: unless-stopped
     environment:
-      BRAIND_URL: "https://${DOMAIN:?Set DOMAIN in deploy/.env}"
-      BRAIND_VAULT: "/vault"
-      BRAIND_STATE: "/state"
-      BRAIND_BIND: "0.0.0.0:8080"
-      BRAIND_READ_ONLY: "${BRAIND_READ_ONLY:-false}"
-      BRAIND_DISABLE_DCR: "${BRAIND_DISABLE_DCR:-false}"
+      INITME_URL: "https://${DOMAIN:?Set DOMAIN in deploy/.env}"
+      INITME_VAULT: "/vault"
+      INITME_STATE: "/state"
+      INITME_BIND: "0.0.0.0:8080"
+      INITME_READ_ONLY: "${INITME_READ_ONLY:-false}"
+      INITME_DISABLE_DCR: "${INITME_DISABLE_DCR:-false}"
       RUST_LOG: "info"
     volumes:
-      # Tip: append `:ro` when BRAIND_READ_ONLY=true so the container cannot write to your vault.
+      # Tip: append `:ro` when INITME_READ_ONLY=true so the container cannot write to your vault.
       - ${VAULT_PATH:-./vault}:/vault
-      - braind_state:/state
+      - initme_state:/state
 
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
     depends_on:
-      - braind
+      - initme
     ports:
       - "80:80"
       - "443:443"
     environment:
       DOMAIN: "${DOMAIN:?Set DOMAIN in deploy/.env}"
-      BRAIND_UPSTREAM: "braind:8080"
+      INITME_UPSTREAM: "initme:8080"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
 
 volumes:
-  braind_state:
+  initme_state:
   caddy_data:
   caddy_config:

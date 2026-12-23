@@ -54,7 +54,7 @@ pub enum AuthError {
     PasswordHash(String),
     #[error("passphrase must be at least {MIN_PASSPHRASE_LEN} characters")]
     PassphraseTooShort,
-    #[error("owner passphrase not initialized; run `braind init` first")]
+    #[error("owner passphrase not initialized; run `initme init` first")]
     NotInitialized,
     #[error("invalid client registration: {0}")]
     InvalidClient(String),
@@ -320,7 +320,7 @@ impl AuthStore {
         if clean.is_empty() {
             return Err(AuthError::EmptyLabel);
         }
-        let plaintext = format!("brd_{}", random_b64url(32));
+        let plaintext = format!("inm_{}", random_b64url(32));
         let token_hash = sha256_b64(&plaintext);
         let now = unix_now();
 
@@ -1123,7 +1123,7 @@ pub async fn oauth_authorize_get(
         Some(false) => {
             return plain_error_html(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "braind is not initialized yet. Run `braind init` on the server first.",
+                "InitMe is not initialized yet. Run `initme init` on the server first.",
             );
         }
         None => {
@@ -1497,8 +1497,8 @@ fn issue_token_pair_tx(
     scope: &str,
     now: i64,
 ) -> Result<TokenResponse, rusqlite::Error> {
-    let access_token = format!("brd_oa_{}", random_b64url(32));
-    let refresh_token = format!("brd_rt_{}", random_b64url(32));
+    let access_token = format!("inm_oa_{}", random_b64url(32));
+    let refresh_token = format!("inm_rt_{}", random_b64url(32));
     let access_hash = sha256_b64(&access_token);
     let refresh_hash = sha256_b64(&refresh_token);
 
@@ -1566,7 +1566,7 @@ fn render_consent_page(
 <head>
 <meta charset=\"utf-8\">
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">
-<title>Authorize braind</title>
+<title>Authorize InitMe</title>
 <style>
   body {{ font-family: system-ui, sans-serif; background: #0d1117; color: #e6edf3; display: grid; place-items: center; min-height: 100vh; margin: 0; padding: 1rem; }}
   main {{ background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 1.75rem; max-width: 400px; width: 100%; }}
@@ -1583,7 +1583,7 @@ fn render_consent_page(
 </head>
 <body>
 <main>
-  <h1>Authorize braind</h1>
+  <h1>Authorize InitMe</h1>
   <p><strong>{}</strong> (<code>{}</code>) wants {access_desc} to your personal Markdown brain.</p>
   {err_html}
   <form method=\"post\" action=\"/oauth/authorize\">
@@ -1943,7 +1943,7 @@ mod tests {
         let store = AuthStore::open(&tmp.path().join("braind.db"), "https://brain.example.com")?;
 
         let tok = store.create_static_token("vps-1")?;
-        assert!(tok.starts_with("brd_"));
+        assert!(tok.starts_with("inm_"));
 
         let id1 = store.verify_bearer(&tok)?.ok_or("expected valid token")?;
         assert_eq!(id1.label, "vps-1");
