@@ -17,8 +17,9 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::auth::{
-    AuthStore, CallerIdentity, authorization_server_metadata, oauth_authorize_get,
-    oauth_authorize_post, oauth_register, oauth_token, protected_resource_metadata, require_bearer,
+    AuthStore, CallerIdentity, authorization_server_metadata, llms_txt, mcp_server_card,
+    oauth_authorize_get, oauth_authorize_post, oauth_register, oauth_token, poppy_metadata,
+    protected_resource_metadata, require_bearer,
 };
 use crate::index::BrainIndex;
 
@@ -450,6 +451,14 @@ pub fn build_router(
             "/.well-known/oauth-authorization-server",
             get(authorization_server_metadata),
         )
+        .route(
+            "/.well-known/openid-configuration",
+            get(authorization_server_metadata),
+        )
+        .route("/.well-known/poppy.json", get(poppy_metadata))
+        .route("/.well-known/mcp.json", get(mcp_server_card))
+        .route("/.well-known/mcp/server-card.json", get(mcp_server_card))
+        .route("/llms.txt", get(llms_txt))
         .with_state(auth)
         .merge(oauth_routes)
         .merge(protected_mcp)
