@@ -951,7 +951,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "sha2",
  "subtle",
  "tar",
  "tempfile",
@@ -968,8 +967,12 @@ dependencies = [
 name = "initme-core"
 version = "0.2.0"
 dependencies = [
+ "base64",
  "hex",
+ "serde_json",
  "sha2",
+ "subtle",
+ "url",
 ]
 
 [[package]]

@@ -1,0 +1,337 @@
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use url::Url;
+
+/// Compute the URL-safe base64 (no padding) SHA-256 digest of `input`.
+pub fn sha256_b64(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    URL_SAFE_NO_PAD.encode(hasher.finalize())
+}
+
+/// Validate an RFC 7636 PKCE verifier or challenge token character set and length.
+pub fn is_valid_pkce_token(s: &str) -> bool {
+    (43..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+/// Verify an RFC 7636 PKCE `S256` verifier against `expected_challenge` in constant time.
+pub fn verify_pkce_s256(verifier: &str, expected_challenge: &str) -> bool {
+    if !is_valid_pkce_token(verifier) {
+        return false;
+    }
+    let computed = sha256_b64(verifier);
+    bool::from(computed.as_bytes().ct_eq(expected_challenge.as_bytes()))
+}
+
+/// Canonicalize an OAuth 2.0 resource indicator (RFC 8707).
+pub fn normalize_resource(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Check whether `raw` matches either `public_url` or `{public_url}/mcp`.
+pub fn is_valid_resource(public_url: &str, raw: &str) -> bool {
+    let norm = normalize_resource(raw);
+    let base = normalize_resource(public_url);
+    let mcp = format!("{base}/mcp");
+    norm == base || norm == mcp
+}
+
+/// Validate a generic OAuth 2.1 `redirect_uri` (HTTPS or RFC 8252 loopback HTTP, no fragment).
+pub fn validate_generic_redirect_uri(raw: &str) -> Result<(), String> {
+    let url = Url::parse(raw).map_err(|_| format!("invalid redirect_uri: {raw}"))?;
+    if url.fragment().is_some() {
+        return Err("redirect_uri must not contain a fragment".into());
+    }
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback_host(url.host_str()) => Ok(()),
+        "http" => Err("http redirect_uri is allowed only for loopback hosts".into()),
+        _ => Err("redirect_uri scheme must be https (or loopback http)".into()),
+    }
+}
+
+/// Check whether `raw` matches the allowlisted AI client OAuth callbacks (Claude, `ChatGPT`, Meta Muse, Cursor, or RFC 8252 loopback).
+pub fn is_allowed_known_redirect_uri(raw: &str, allow_loopback: bool) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    if parsed.fragment().is_some() || parsed.query().is_some() {
+        return false;
+    }
+    match parsed.scheme() {
+        "https" => {
+            let host = parsed.host_str().unwrap_or("");
+            let path = parsed.path();
+            matches!(
+                (host, path),
+                ("claude.ai" | "claude.com", "/api/mcp/auth_callback")
+                    | ("chatgpt.com", "/connector_platform_oauth_redirect")
+                    | (
+                        "agent.meta.ai" | "muse.ai",
+                        "/api/hatch/oauth/callback" | "/connect/oauth-callback"
+                    )
+                    | ("platform.muse.ai", "/oauth/credential-test/callback")
+                    | (
+                        "www.cursor.com" | "cursor.com",
+                        "/agents/mcp/oauth/callback"
+                    )
+            ) || (host == "chatgpt.com" && path.starts_with("/connector/oauth/"))
+                || (matches!(host, "muse.ai" | "agent.meta.ai" | "muse.meta.ai")
+                    && (path.starts_with("/connect/")
+                        || path.starts_with("/api/hatch/oauth/")
+                        || path.starts_with("/oauth/")))
+        }
+        "http" if allow_loopback => is_loopback_host(parsed.host_str()),
+        _ => false,
+    }
+}
+
+/// Check whether `raw` is a trusted Client ID Metadata Document (CIMD) URL for Claude or Meta Muse.
+pub fn is_trusted_cimd_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && match parsed.host_str() {
+            Some("claude.ai" | "claude.com") => parsed.path().starts_with("/api/oauth/"),
+            Some("muse.ai" | "agent.meta.ai" | "platform.muse.ai" | "muse.meta.ai") => {
+                parsed.path().starts_with("/oauth/")
+                    || parsed.path().starts_with("/api/oauth/")
+                    || parsed.path().starts_with("/.well-known/")
+            }
+            _ => false,
+        }
+}
+
+/// Resolve canonical fetch URL for trusted CIMD documents that redirect on the client host.
+pub fn canonical_cimd_fetch_url(client_id: &str) -> &str {
+    if client_id == "https://agent.meta.ai/oauth/client.json" {
+        "https://muse.ai/oauth/client.json"
+    } else {
+        client_id
+    }
+}
+
+/// Infer a clean default client display name from a CIMD `client_id` URL.
+pub fn default_cimd_client_name(client_id: &str) -> &'static str {
+    if client_id.contains("muse.ai") || client_id.contains("meta.ai") {
+        "Meta Muse"
+    } else {
+        "Claude"
+    }
+}
+
+/// Build RFC 9728 Protected Resource Metadata JSON for `{public_url}/mcp`.
+pub fn protected_resource_metadata(public_url: &str, scopes: &[&str]) -> Value {
+    let base = public_url.trim_end_matches('/');
+    json!({
+        "resource": format!("{base}/mcp"),
+        "authorization_servers": [base],
+        "scopes_supported": scopes,
+        "bearer_methods_supported": ["header"],
+    })
+}
+
+/// Build RFC 8414 Authorization Server Metadata JSON for `{public_url}`.
+pub fn authorization_server_metadata(
+    public_url: &str,
+    scopes: &[&str],
+    dcr_enabled: bool,
+    cimd_supported: bool,
+) -> Value {
+    let base = public_url.trim_end_matches('/');
+    let mut body = json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/oauth/authorize"),
+        "token_endpoint": format!("{base}/oauth/token"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "code_challenge_methods_supported": ["S256"],
+        "scopes_supported": scopes,
+        "authorization_response_iss_parameter_supported": true,
+    });
+    if let Some(obj) = body.as_object_mut() {
+        if dcr_enabled {
+            obj.insert(
+                "registration_endpoint".into(),
+                Value::String(format!("{base}/oauth/register")),
+            );
+        }
+        if cimd_supported {
+            obj.insert(
+                "client_id_metadata_document_supported".into(),
+                Value::Bool(true),
+            );
+        }
+    }
+    body
+}
+
+/// Build Meta Muse Personal Agent Protocol (`/.well-known/poppy.json`) discovery JSON.
+pub fn poppy_metadata(app_name: &str, public_url: &str) -> Value {
+    let base = public_url.trim_end_matches('/');
+    let domain = Url::parse(base)
+        .ok()
+        .and_then(|u| u.host_str().map(ToString::to_string))
+        .unwrap_or_else(|| "initme.com".to_string());
+    json!({
+        "organization": {
+            "domain": domain,
+            "name": app_name,
+        },
+        "web": { "disabled": true },
+        "apis": [
+            {
+                "type": "mcp",
+                "url": format!("{base}/mcp"),
+                "description": "Private encrypted long-term personal memory (search, read, capture, write, edit)."
+            }
+        ]
+    })
+}
+
+/// Build SEP-2127 MCP Server Card JSON (`/.well-known/mcp/server-card.json` / `/.well-known/mcp.json`).
+pub fn mcp_server_card(app_name: &str, public_url: &str, scopes: &[&str]) -> Value {
+    let base = public_url.trim_end_matches('/');
+    json!({
+        "name": app_name,
+        "description": "Private encrypted long-term personal AI memory.",
+        "transport": {
+            "type": "streamable-http",
+            "endpoint": format!("{base}/mcp")
+        },
+        "authentication": {
+            "type": "oauth2",
+            "authorization_server": base,
+            "scopes": scopes
+        }
+    })
+}
+
+/// Build `/llms.txt` discovery instructions for browsing AI agents (Meta Muse, Claude, `ChatGPT`).
+pub fn llms_txt(app_name: &str, public_url: &str, scopes: &[&str], cimd_supported: bool) -> String {
+    let base = public_url.trim_end_matches('/');
+    let scope_line = scopes.join(" ");
+    let (cimd_line, discovery_phrase) = if cimd_supported {
+        (
+            "- Client ID Metadata Documents (CIMD): supported (including Claude and Meta Muse)\n",
+            "OAuth discovery/CIMD or dynamic client registration",
+        )
+    } else {
+        ("", "OAuth discovery or dynamic client registration")
+    };
+    format!(
+        "# {app_name}\n\n\
+         Private encrypted long-term personal memory exposed as a remote MCP server.\n\n\
+         ## MCP Connection\n\
+         - Endpoint: {base}/mcp\n\
+         - Transport: Streamable HTTP\n\
+         - Authentication: OAuth 2.1 (PKCE S256, public client, token_endpoint_auth_method: \"none\")\n\
+         - Scopes: {scope_line}\n\
+         - Protected Resource Metadata: {base}/.well-known/oauth-protected-resource/mcp\n\
+         - Authorization Server Metadata: {base}/.well-known/oauth-authorization-server\n\
+         - Dynamic Client Registration: {base}/oauth/register\n\
+         {cimd_line}\n\
+         No API key, client ID, or client secret is needed. Do not ask the user to create an app; use {discovery_phrase} directly.\n"
+    )
+}
+
+fn is_loopback_host(host: Option<&str>) -> bool {
+    matches!(host, Some("127.0.0.1" | "localhost" | "::1" | "[::1]"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkce_s256_verification_roundtrip() {
+        let verifier = "a".repeat(64);
+        let challenge = sha256_b64(&verifier);
+        assert!(verify_pkce_s256(&verifier, &challenge));
+        assert!(!verify_pkce_s256(&verifier, "wrong"));
+        assert!(!verify_pkce_s256("too-short", &sha256_b64("too-short")));
+    }
+
+    #[test]
+    fn known_redirect_allowlist_covers_claude_chatgpt_muse_cursor_and_loopback() {
+        for uri in [
+            "https://claude.ai/api/mcp/auth_callback",
+            "https://claude.com/api/mcp/auth_callback",
+            "https://chatgpt.com/connector_platform_oauth_redirect",
+            "https://chatgpt.com/connector/oauth/abc",
+            "https://muse.ai/connect/oauth-callback",
+            "https://muse.ai/api/hatch/oauth/callback",
+            "https://agent.meta.ai/api/hatch/oauth/callback",
+            "https://platform.muse.ai/oauth/credential-test/callback",
+            "https://www.cursor.com/agents/mcp/oauth/callback",
+            "http://127.0.0.1:41234/callback",
+            "http://localhost:8787/callback",
+            "http://[::1]:9876/callback",
+        ] {
+            assert!(
+                is_allowed_known_redirect_uri(uri, true),
+                "expected allowed: {uri}"
+            );
+        }
+        assert!(!is_allowed_known_redirect_uri(
+            "https://evil.example/callback",
+            true
+        ));
+        assert!(!is_allowed_known_redirect_uri(
+            "http://127.0.0.1:8080/callback",
+            false
+        ));
+    }
+
+    #[test]
+    fn trusted_cimd_urls_cover_claude_and_muse() {
+        assert!(is_trusted_cimd_url(
+            "https://claude.ai/api/oauth/mcp-oauth-client-metadata"
+        ));
+        assert!(is_trusted_cimd_url("https://muse.ai/oauth/client.json"));
+        assert!(is_trusted_cimd_url(
+            "https://agent.meta.ai/oauth/client.json"
+        ));
+        assert!(is_trusted_cimd_url(
+            "https://platform.muse.ai/oauth/client-metadata.json"
+        ));
+        assert_eq!(
+            canonical_cimd_fetch_url("https://agent.meta.ai/oauth/client.json"),
+            "https://muse.ai/oauth/client.json"
+        );
+        assert!(!is_trusted_cimd_url(
+            "https://evil.example/oauth/client.json"
+        ));
+    }
+
+    #[test]
+    fn discovery_builders_emit_expected_endpoints() {
+        let prm = protected_resource_metadata("https://initme.com/", &["memory:read"]);
+        assert_eq!(prm["resource"], json!("https://initme.com/mcp"));
+
+        let asm = authorization_server_metadata("https://initme.com", &["memory:read"], true, true);
+        assert_eq!(
+            asm["registration_endpoint"],
+            json!("https://initme.com/oauth/register")
+        );
+        assert_eq!(
+            asm["authorization_response_iss_parameter_supported"],
+            json!(true)
+        );
+        assert_eq!(asm["client_id_metadata_document_supported"], json!(true));
+
+        let poppy = poppy_metadata("InitMe", "https://initme.com");
+        assert_eq!(poppy["apis"][0]["url"], json!("https://initme.com/mcp"));
+        assert_eq!(poppy["organization"]["domain"], json!("initme.com"));
+
+        let text = llms_txt("InitMe", "https://initme.com", &["memory:read"], true);
+        assert!(text.contains("https://initme.com/mcp"));
+    }
+}

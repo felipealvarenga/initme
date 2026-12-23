@@ -10,19 +10,21 @@ use axum::Json;
 use axum::extract::rejection::{FormRejection, JsonRejection};
 use axum::extract::{Form, Query, Request, State};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, ORIGIN, PRAGMA, RETRY_AFTER,
-    WWW_AUTHENTICATE,
+    ACCESS_CONTROL_ALLOW_ORIGIN, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, ORIGIN,
+    PRAGMA, RETRY_AFTER, WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD as B64_STANDARD, URL_SAFE_NO_PAD};
+pub use initme_core::oauth::sha256_b64;
+use initme_core::oauth::{
+    self, is_valid_pkce_token, normalize_resource, validate_generic_redirect_uri, verify_pkce_s256,
+};
 use rand::Rng;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use thiserror::Error;
 use url::Url;
 
@@ -477,7 +479,7 @@ impl AuthStore {
         let mut validated = Vec::with_capacity(redirect_uris.len());
         for raw in redirect_uris {
             let trimmed = raw.trim();
-            validate_redirect_uri(trimmed)?;
+            validate_generic_redirect_uri(trimmed).map_err(AuthError::InvalidClient)?;
             validated.push(trimmed.to_string());
         }
         let name = client_name
@@ -828,10 +830,7 @@ impl AuthStore {
     }
 
     fn is_valid_resource(&self, raw: &str) -> bool {
-        let norm = normalize_resource(raw);
-        let base = normalize_resource(&self.public_url);
-        let mcp = format!("{base}/mcp");
-        norm == base || norm == mcp
+        oauth::is_valid_resource(&self.public_url, raw)
     }
 
     fn check_same_origin(&self, headers: &HeaderMap) -> bool {
@@ -1005,39 +1004,47 @@ fn unauthorized_response(public_url: &str) -> Response {
 }
 
 pub async fn protected_resource_metadata(State(auth): State<AuthStore>) -> Response {
-    let base = auth.public_url();
-    json_with_nosniff(
-        StatusCode::OK,
-        serde_json::json!({
-            "resource": format!("{base}/mcp"),
-            "authorization_servers": [base],
-            "bearer_methods_supported": ["header"],
-            "scopes_supported": ["brain"],
-        }),
-    )
+    discovery_json(oauth::protected_resource_metadata(
+        auth.public_url(),
+        &["brain"],
+    ))
 }
 
 pub async fn authorization_server_metadata(State(auth): State<AuthStore>) -> Response {
-    let base = auth.public_url();
-    let mut body = serde_json::json!({
-        "issuer": base,
-        "authorization_endpoint": format!("{base}/oauth/authorize"),
-        "token_endpoint": format!("{base}/oauth/token"),
-        "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
-        "token_endpoint_auth_methods_supported": ["none"],
-        "code_challenge_methods_supported": ["S256"],
-        "scopes_supported": ["brain"],
-    });
-    if auth.dcr_enabled()
-        && let Some(obj) = body.as_object_mut()
-    {
-        obj.insert(
-            "registration_endpoint".into(),
-            serde_json::Value::String(format!("{base}/oauth/register")),
-        );
-    }
-    json_with_nosniff(StatusCode::OK, body)
+    discovery_json(oauth::authorization_server_metadata(
+        auth.public_url(),
+        &["brain"],
+        auth.dcr_enabled(),
+        false,
+    ))
+}
+
+pub async fn poppy_metadata(State(auth): State<AuthStore>) -> Response {
+    discovery_json(oauth::poppy_metadata("InitMe", auth.public_url()))
+}
+
+pub async fn mcp_server_card(State(auth): State<AuthStore>) -> Response {
+    discovery_json(oauth::mcp_server_card(
+        "InitMe",
+        auth.public_url(),
+        &["brain"],
+    ))
+}
+
+pub async fn llms_txt(State(auth): State<AuthStore>) -> Response {
+    let body = oauth::llms_txt("InitMe", auth.public_url(), &["brain"], false);
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut()
+        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp
 }
 
 pub async fn oauth_register(
@@ -1269,7 +1276,7 @@ pub async fn oauth_authorize_post(
         tracing::info!(client = %pending.client_name, "oauth authorization denied by owner");
         return redirect_with_params(
             &pending.redirect_uri,
-            &[("error", "access_denied")],
+            &[("error", "access_denied"), ("iss", auth.public_url())],
             pending.state.as_deref(),
         );
     }
@@ -1322,7 +1329,7 @@ pub async fn oauth_authorize_post(
     tracing::info!(client = %pending.client_name, "oauth authorization approved by owner");
     redirect_with_params(
         &pending.redirect_uri,
-        &[("code", &code)],
+        &[("code", &code), ("iss", auth.public_url())],
         pending.state.as_deref(),
     )
 }
@@ -1470,6 +1477,13 @@ fn json_with_nosniff<T: Serialize>(status: StatusCode, body: T) -> Response {
         "x-content-type-options",
         HeaderValue::from_static("nosniff"),
     );
+    resp
+}
+
+fn discovery_json<T: Serialize>(body: T) -> Response {
+    let mut resp = json_with_nosniff(StatusCode::OK, body);
+    resp.headers_mut()
+        .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     resp
 }
 
@@ -1730,50 +1744,6 @@ fn extract_origin(raw_url: &str) -> Option<String> {
     }
 }
 
-fn normalize_resource(raw: &str) -> String {
-    raw.trim().trim_end_matches('/').to_ascii_lowercase()
-}
-
-fn validate_redirect_uri(raw: &str) -> Result<(), AuthError> {
-    let url = Url::parse(raw)
-        .map_err(|_| AuthError::InvalidClient(format!("invalid redirect_uri: {raw}")))?;
-    if url.fragment().is_some() {
-        return Err(AuthError::InvalidClient(
-            "redirect_uri must not contain a fragment".into(),
-        ));
-    }
-    match url.scheme() {
-        "https" => Ok(()),
-        "http" => {
-            let host = url.host_str().unwrap_or("");
-            if matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1") {
-                Ok(())
-            } else {
-                Err(AuthError::InvalidClient(
-                    "http redirect_uri is allowed only for loopback hosts".into(),
-                ))
-            }
-        }
-        _ => Err(AuthError::InvalidClient(
-            "redirect_uri scheme must be https (or loopback http)".into(),
-        )),
-    }
-}
-
-fn verify_pkce_s256(verifier: &str, expected_challenge: &str) -> bool {
-    if !is_valid_pkce_token(verifier) {
-        return false;
-    }
-    let computed = sha256_b64(verifier);
-    bool::from(computed.as_bytes().ct_eq(expected_challenge.as_bytes()))
-}
-
-fn is_valid_pkce_token(s: &str) -> bool {
-    (43..=128).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
-}
-
 fn init_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS owner (
@@ -1918,12 +1888,6 @@ fn random_hex(len: usize) -> String {
     hex::encode(buf)
 }
 
-pub fn sha256_b64(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    URL_SAFE_NO_PAD.encode(hasher.finalize())
-}
-
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2014,11 +1978,14 @@ mod tests {
 
     #[test]
     fn redirect_uri_policy_blocks_unsafe_schemes() {
-        assert!(validate_redirect_uri("https://grok.com/connectors-oauth-exchange-code/").is_ok());
-        assert!(validate_redirect_uri("http://localhost:3000/callback").is_ok());
-        assert!(validate_redirect_uri("http://evil.com/callback").is_err());
-        assert!(validate_redirect_uri("javascript:alert(1)").is_err());
-        assert!(validate_redirect_uri("https://grok.com/cb#frag").is_err());
+        assert!(
+            validate_generic_redirect_uri("https://grok.com/connectors-oauth-exchange-code/")
+                .is_ok()
+        );
+        assert!(validate_generic_redirect_uri("http://localhost:3000/callback").is_ok());
+        assert!(validate_generic_redirect_uri("http://evil.com/callback").is_err());
+        assert!(validate_generic_redirect_uri("javascript:alert(1)").is_err());
+        assert!(validate_generic_redirect_uri("https://grok.com/cb#frag").is_err());
     }
 
     #[test]

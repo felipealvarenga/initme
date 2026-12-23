@@ -141,18 +141,47 @@ async fn oauth_21_pkce_dcr_refresh_and_replay_protection() {
         .unwrap();
     assert_eq!(prm["resource"], format!("{}/mcp", srv.base_url));
 
-    let as_meta: Value = client
+    let as_resp = client
         .get(format!(
             "{}/.well-known/oauth-authorization-server",
             srv.base_url
         ))
         .send()
         .await
+        .unwrap();
+    assert_eq!(
+        as_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap(),
+        "*"
+    );
+    let as_meta: Value = as_resp.json().await.unwrap();
+    assert_eq!(as_meta["code_challenge_methods_supported"], json!(["S256"]));
+    assert_eq!(
+        as_meta["authorization_response_iss_parameter_supported"],
+        json!(true)
+    );
+
+    let poppy: Value = client
+        .get(format!("{}/.well-known/poppy.json", srv.base_url))
+        .send()
+        .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(as_meta["code_challenge_methods_supported"], json!(["S256"]));
+    assert_eq!(poppy["apis"][0]["url"], format!("{}/mcp", srv.base_url));
+
+    let llms = client
+        .get(format!("{}/llms.txt", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(llms.contains(&format!("{}/mcp", srv.base_url)));
 
     // 3. Dynamic Client Registration (Grok callback style).
     let redirect_uri = "https://grok.com/connectors-oauth-exchange-code/";
@@ -300,6 +329,13 @@ async fn oauth_21_pkce_dcr_refresh_and_replay_protection() {
         .1
         .into_owned();
     assert_eq!(state, "xyz-state");
+    let iss = parsed_loc
+        .query_pairs()
+        .find(|(k, _)| k == "iss")
+        .unwrap()
+        .1
+        .into_owned();
+    assert_eq!(iss, srv.base_url);
 
     // 8. Token exchange works with HTTP Basic client_id fallback and valid PKCE verifier.
     let tok_resp = client
