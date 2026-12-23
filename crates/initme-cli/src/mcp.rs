@@ -434,7 +434,7 @@ pub fn build_router(
                     Json(serde_json::json!({
                         "name": "initme",
                         "mcp_endpoint": format!("{base}/mcp"),
-                        "oauth_resource_metadata": format!("{base}/.well-known/oauth-protected-resource"),
+                        "oauth_resource_metadata": format!("{base}/.well-known/oauth-protected-resource/mcp"),
                     }))
                 }
             }),

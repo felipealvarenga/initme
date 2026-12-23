@@ -409,6 +409,7 @@ async fn oauth_21_pkce_dcr_refresh_and_replay_protection() {
     assert_eq!(ref_resp.status(), 200);
     let rotated: Value = ref_resp.json().await.unwrap();
     let access2 = rotated["access_token"].as_str().unwrap().to_string();
+    let refresh2 = rotated["refresh_token"].as_str().unwrap().to_string();
     assert_ne!(access1, access2);
 
     // 11. Immediate concurrent retry of old refresh token within grace window returns 400
@@ -435,16 +436,66 @@ async fn oauth_21_pkce_dcr_refresh_and_replay_protection() {
         .unwrap();
     assert_eq!(during_grace.status(), 200);
 
-    // 12. Revoking the OAuth client immediately revokes access2 and removes registration.
-    assert!(srv.auth.revoke_oauth_client(&client_id).unwrap());
-    let after_revoke = client
-        .post(format!("{}/mcp", srv.base_url))
-        .header("Authorization", format!("Bearer {access2}"))
-        .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+    let revoke_access = client
+        .post(format!("{}/oauth/revoke", srv.base_url))
+        .form(&[("token", access2.as_str())])
         .send()
         .await
         .unwrap();
-    assert_eq!(after_revoke.status(), 401);
+    assert_eq!(revoke_access.status(), 200);
+    assert_eq!(
+        revoke_access.headers().get("cache-control").unwrap(),
+        "no-store"
+    );
+    let after_access_revoke = client
+        .post(format!("{}/mcp", srv.base_url))
+        .header("Authorization", format!("Bearer {access2}"))
+        .json(&json!({"jsonrpc": "2.0", "id": 21, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_access_revoke.status(), 401);
+
+    let revoke_refresh = client
+        .post(format!("{}/oauth/revoke", srv.base_url))
+        .form(&[("token", refresh2.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_refresh.status(), 200);
+    let refresh_after_revoke = client
+        .post(format!("{}/oauth/token", srv.base_url))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh2.as_str()),
+            ("client_id", client_id.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh_after_revoke.status(), 400);
+    let refresh_err: Value = refresh_after_revoke.json().await.unwrap();
+    assert_eq!(refresh_err["error"], "invalid_grant");
+
+    let revoke_unknown = client
+        .post(format!("{}/oauth/revoke", srv.base_url))
+        .form(&[("token", "inm_does_not_exist")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_unknown.status(), 200);
+
+    let revoke_missing = client
+        .post(format!("{}/oauth/revoke", srv.base_url))
+        .form(&[("other", "x")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_missing.status(), 400);
+    let missing_err: Value = revoke_missing.json().await.unwrap();
+    assert_eq!(missing_err["error"], "invalid_request");
+
+    assert!(srv.auth.revoke_oauth_client(&client_id).unwrap());
 }
 
 #[tokio::test]

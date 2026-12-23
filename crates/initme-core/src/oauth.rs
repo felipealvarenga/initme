@@ -126,22 +126,23 @@ pub fn default_cimd_client_name(client_id: &str) -> &'static str {
     }
 }
 
-/// Build RFC 9728 Protected Resource Metadata JSON for the domain root `{public_url}` (Poppy 1.0).
-pub fn domain_protected_resource_metadata(public_url: &str, scopes: &[&str]) -> Value {
+/// Build RFC 9728 Protected Resource Metadata JSON for `{public_url}{resource_path}`.
+pub fn protected_resource_metadata(
+    public_url: &str,
+    resource_path: &str,
+    scopes: &[&str],
+) -> Value {
     let base = public_url.trim_end_matches('/');
+    let suffix = resource_path.trim_end_matches('/');
+    let resource = if suffix.is_empty() {
+        base.to_string()
+    } else if suffix.starts_with('/') {
+        format!("{base}{suffix}")
+    } else {
+        format!("{base}/{suffix}")
+    };
     json!({
-        "resource": base,
-        "authorization_servers": [base],
-        "scopes_supported": scopes,
-        "bearer_methods_supported": ["header"],
-    })
-}
-
-/// Build RFC 9728 Protected Resource Metadata JSON for `{public_url}/mcp`.
-pub fn protected_resource_metadata(public_url: &str, scopes: &[&str]) -> Value {
-    let base = public_url.trim_end_matches('/');
-    json!({
-        "resource": format!("{base}/mcp"),
+        "resource": resource,
         "authorization_servers": [base],
         "scopes_supported": scopes,
         "bearer_methods_supported": ["header"],
@@ -194,8 +195,8 @@ pub fn poppy_metadata(app_name: &str, public_url: &str, scopes: &[(&str, &str, &
         .and_then(|u| {
             let host = u.host_str()?;
             Some(match u.port() {
-                Some(port) if port != 443 => format!("{host}:{port}"),
-                _ => host.to_string(),
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_string(),
             })
         })
         .unwrap_or_else(|| "initme.com".to_string());
@@ -346,11 +347,10 @@ mod tests {
 
     #[test]
     fn discovery_builders_emit_expected_endpoints() {
-        let domain_prm =
-            domain_protected_resource_metadata("https://initme.com/", &["memory:read"]);
+        let domain_prm = protected_resource_metadata("https://initme.com/", "", &["memory:read"]);
         assert_eq!(domain_prm["resource"], json!("https://initme.com"));
 
-        let prm = protected_resource_metadata("https://initme.com/", &["memory:read"]);
+        let prm = protected_resource_metadata("https://initme.com/", "/mcp", &["memory:read"]);
         assert_eq!(prm["resource"], json!("https://initme.com/mcp"));
 
         let asm = authorization_server_metadata("https://initme.com", &["memory:read"], true, true);
@@ -381,7 +381,25 @@ mod tests {
         assert_eq!(poppy["apis"][0]["url"], json!("https://initme.com/mcp"));
         assert_eq!(poppy["organization"]["domain"], json!("initme.com"));
         assert_eq!(poppy["auth"]["issuer"], json!("https://initme.com"));
+        assert_eq!(
+            poppy["auth"]["scopes"],
+            json!({ "memory:read": "Read saved memories" })
+        );
+        assert_eq!(
+            poppy["auth"]["scope_hints"],
+            json!({ "memory:read": { "changes": "none", "personal_data": true } })
+        );
         assert!(poppy.get("web").is_none());
+
+        let poppy_port = poppy_metadata(
+            "InitMe",
+            "https://initme.com:8443",
+            &[("memory:read", "Read saved memories", "none")],
+        );
+        assert_eq!(
+            poppy_port["organization"]["domain"],
+            json!("initme.com:8443")
+        );
 
         let text = llms_txt("InitMe", "https://initme.com", &["memory:read"], true);
         assert!(text.contains("https://initme.com/mcp"));
