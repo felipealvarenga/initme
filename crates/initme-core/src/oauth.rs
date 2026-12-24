@@ -126,11 +126,23 @@ pub fn default_cimd_client_name(client_id: &str) -> &'static str {
     }
 }
 
-/// Build RFC 9728 Protected Resource Metadata JSON for `{public_url}/mcp`.
-pub fn protected_resource_metadata(public_url: &str, scopes: &[&str]) -> Value {
+/// Build RFC 9728 Protected Resource Metadata JSON for `{public_url}{resource_path}`.
+pub fn protected_resource_metadata(
+    public_url: &str,
+    resource_path: &str,
+    scopes: &[&str],
+) -> Value {
     let base = public_url.trim_end_matches('/');
+    let suffix = resource_path.trim_end_matches('/');
+    let resource = if suffix.is_empty() {
+        base.to_string()
+    } else if suffix.starts_with('/') {
+        format!("{base}{suffix}")
+    } else {
+        format!("{base}/{suffix}")
+    };
     json!({
-        "resource": format!("{base}/mcp"),
+        "resource": resource,
         "authorization_servers": [base],
         "scopes_supported": scopes,
         "bearer_methods_supported": ["header"],
@@ -149,11 +161,13 @@ pub fn authorization_server_metadata(
         "issuer": base,
         "authorization_endpoint": format!("{base}/oauth/authorize"),
         "token_endpoint": format!("{base}/oauth/token"),
+        "revocation_endpoint": format!("{base}/oauth/revoke"),
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "token_endpoint_auth_methods_supported": ["none"],
         "code_challenge_methods_supported": ["S256"],
         "scopes_supported": scopes,
+        "protected_resources": [base, format!("{base}/mcp")],
         "authorization_response_iss_parameter_supported": true,
     });
     if let Some(obj) = body.as_object_mut() {
@@ -173,19 +187,39 @@ pub fn authorization_server_metadata(
     body
 }
 
-/// Build Meta Muse Personal Agent Protocol (`/.well-known/poppy.json`) discovery JSON.
-pub fn poppy_metadata(app_name: &str, public_url: &str) -> Value {
+/// Build Poppy 1.0 Personal Agent Protocol (`/.well-known/poppy.json`) discovery JSON.
+pub fn poppy_metadata(app_name: &str, public_url: &str, scopes: &[(&str, &str, &str)]) -> Value {
     let base = public_url.trim_end_matches('/');
     let domain = Url::parse(base)
         .ok()
-        .and_then(|u| u.host_str().map(ToString::to_string))
+        .and_then(|u| {
+            let host = u.host_str()?;
+            Some(match u.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host.to_string(),
+            })
+        })
         .unwrap_or_else(|| "initme.com".to_string());
+    let mut scope_descs = serde_json::Map::new();
+    let mut scope_hints = serde_json::Map::new();
+    for &(name, description, changes) in scopes {
+        scope_descs.insert(name.to_string(), Value::String(description.to_string()));
+        scope_hints.insert(
+            name.to_string(),
+            json!({ "changes": changes, "personal_data": true }),
+        );
+    }
     json!({
+        "protocol_version": "1.0",
         "organization": {
-            "domain": domain,
             "name": app_name,
+            "domain": domain,
         },
-        "web": { "disabled": true },
+        "auth": {
+            "issuer": base,
+            "scopes": scope_descs,
+            "scope_hints": scope_hints,
+        },
         "apis": [
             {
                 "type": "mcp",
@@ -313,7 +347,10 @@ mod tests {
 
     #[test]
     fn discovery_builders_emit_expected_endpoints() {
-        let prm = protected_resource_metadata("https://initme.com/", &["memory:read"]);
+        let domain_prm = protected_resource_metadata("https://initme.com/", "", &["memory:read"]);
+        assert_eq!(domain_prm["resource"], json!("https://initme.com"));
+
+        let prm = protected_resource_metadata("https://initme.com/", "/mcp", &["memory:read"]);
         assert_eq!(prm["resource"], json!("https://initme.com/mcp"));
 
         let asm = authorization_server_metadata("https://initme.com", &["memory:read"], true, true);
@@ -322,14 +359,47 @@ mod tests {
             json!("https://initme.com/oauth/register")
         );
         assert_eq!(
+            asm["revocation_endpoint"],
+            json!("https://initme.com/oauth/revoke")
+        );
+        assert_eq!(
+            asm["protected_resources"],
+            json!(["https://initme.com", "https://initme.com/mcp"])
+        );
+        assert_eq!(
             asm["authorization_response_iss_parameter_supported"],
             json!(true)
         );
         assert_eq!(asm["client_id_metadata_document_supported"], json!(true));
 
-        let poppy = poppy_metadata("InitMe", "https://initme.com");
+        let poppy = poppy_metadata(
+            "InitMe",
+            "https://initme.com",
+            &[("memory:read", "Read saved memories", "none")],
+        );
+        assert_eq!(poppy["protocol_version"], json!("1.0"));
         assert_eq!(poppy["apis"][0]["url"], json!("https://initme.com/mcp"));
         assert_eq!(poppy["organization"]["domain"], json!("initme.com"));
+        assert_eq!(poppy["auth"]["issuer"], json!("https://initme.com"));
+        assert_eq!(
+            poppy["auth"]["scopes"],
+            json!({ "memory:read": "Read saved memories" })
+        );
+        assert_eq!(
+            poppy["auth"]["scope_hints"],
+            json!({ "memory:read": { "changes": "none", "personal_data": true } })
+        );
+        assert!(poppy.get("web").is_none());
+
+        let poppy_port = poppy_metadata(
+            "InitMe",
+            "https://initme.com:8443",
+            &[("memory:read", "Read saved memories", "none")],
+        );
+        assert_eq!(
+            poppy_port["organization"]["domain"],
+            json!("initme.com:8443")
+        );
 
         let text = llms_txt("InitMe", "https://initme.com", &["memory:read"], true);
         assert!(text.contains("https://initme.com/mcp"));

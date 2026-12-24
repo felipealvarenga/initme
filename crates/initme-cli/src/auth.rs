@@ -373,6 +373,24 @@ impl AuthStore {
         Ok(n1 + n2)
     }
 
+    pub fn revoke_token(&self, raw_token: &str) -> Result<usize, AuthError> {
+        let token_hash = sha256_b64(raw_token);
+        let conn = self.conn.lock().map_err(|_| AuthError::LockPoisoned)?;
+        let n1 = conn.execute(
+            "UPDATE tokens SET revoked = 1 WHERE token_hash = ?1 AND revoked = 0",
+            params![token_hash],
+        )?;
+        let n2 = conn.execute(
+            "UPDATE refresh_tokens SET revoked = 1 WHERE token_hash = ?1 AND revoked = 0",
+            params![token_hash],
+        )?;
+        let changed = n1 + n2;
+        if changed > 0 {
+            self.invalidate_token_cache();
+        }
+        Ok(changed)
+    }
+
     fn invalidate_token_cache(&self) {
         if let Ok(mut cache) = self.token_cache.write() {
             cache.clear();
@@ -950,6 +968,11 @@ pub struct TokenForm {
     pub resource: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct RevokeForm {
+    pub token: String,
+}
+
 /// Axum middleware enforcing Bearer token authentication for `/mcp` without blocking Tokio.
 pub async fn require_bearer(
     State(auth): State<AuthStore>,
@@ -984,7 +1007,7 @@ pub async fn require_bearer(
 }
 
 fn unauthorized_response(public_url: &str) -> Response {
-    let metadata_url = format!("{public_url}/.well-known/oauth-protected-resource");
+    let metadata_url = format!("{public_url}/.well-known/oauth-protected-resource/mcp");
     let header_val = format!("Bearer resource_metadata=\"{metadata_url}\"");
     let mut resp = (
         StatusCode::UNAUTHORIZED,
@@ -1003,9 +1026,18 @@ fn unauthorized_response(public_url: &str) -> Response {
     resp
 }
 
+pub async fn domain_protected_resource_metadata(State(auth): State<AuthStore>) -> Response {
+    protected_resource_response(&auth, "")
+}
+
 pub async fn protected_resource_metadata(State(auth): State<AuthStore>) -> Response {
+    protected_resource_response(&auth, "/mcp")
+}
+
+fn protected_resource_response(auth: &AuthStore, resource_path: &str) -> Response {
     discovery_json(oauth::protected_resource_metadata(
         auth.public_url(),
+        resource_path,
         &["brain"],
     ))
 }
@@ -1020,7 +1052,15 @@ pub async fn authorization_server_metadata(State(auth): State<AuthStore>) -> Res
 }
 
 pub async fn poppy_metadata(State(auth): State<AuthStore>) -> Response {
-    discovery_json(oauth::poppy_metadata("InitMe", auth.public_url()))
+    discovery_json(oauth::poppy_metadata(
+        "InitMe",
+        auth.public_url(),
+        &[(
+            "brain",
+            "Search, read, and update your personal Markdown memory",
+            "reversible",
+        )],
+    ))
 }
 
 pub async fn mcp_server_card(State(auth): State<AuthStore>) -> Response {
@@ -1439,6 +1479,55 @@ pub async fn oauth_token(
             "server_error",
             "internal token error",
         ),
+    }
+}
+
+pub async fn oauth_revoke(
+    State(auth): State<AuthStore>,
+    form_result: Result<Form<RevokeForm>, FormRejection>,
+) -> Response {
+    let Form(form) = match form_result {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            tracing::warn!(reason = %err, "oauth revoke form parse failed");
+            return oauth_error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid revocation request body",
+            );
+        }
+    };
+    let token = form.token.trim().to_string();
+    if token.is_empty() {
+        return oauth_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "missing token parameter",
+        );
+    }
+    match tokio::task::spawn_blocking(move || auth.revoke_token(&token)).await {
+        Ok(Ok(_)) => {
+            let mut resp = StatusCode::OK.into_response();
+            resp.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(reason = %err, "oauth token revocation failed");
+            oauth_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "token revocation failed",
+            )
+        }
+        Err(err) => {
+            tracing::warn!(reason = %err, "oauth token revocation task panicked");
+            oauth_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "token revocation failed",
+            )
+        }
     }
 }
 
