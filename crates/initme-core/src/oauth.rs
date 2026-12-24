@@ -84,7 +84,8 @@ pub fn is_allowed_known_redirect_uri(raw: &str, allow_loopback: bool) -> bool {
                 || (matches!(host, "muse.ai" | "agent.meta.ai" | "muse.meta.ai")
                     && (path.starts_with("/connect/")
                         || path.starts_with("/api/hatch/oauth/")
-                        || path.starts_with("/oauth/")))
+                        || path.starts_with("/oauth/")
+                        || path.starts_with("/poppy/")))
         }
         "http" if allow_loopback => is_loopback_host(parsed.host_str()),
         _ => false,
@@ -97,15 +98,35 @@ pub fn is_trusted_cimd_url(raw: &str) -> bool {
         return false;
     };
     parsed.scheme() == "https"
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
         && match parsed.host_str() {
             Some("claude.ai" | "claude.com") => parsed.path().starts_with("/api/oauth/"),
             Some("muse.ai" | "agent.meta.ai" | "platform.muse.ai" | "muse.meta.ai") => {
-                parsed.path().starts_with("/oauth/")
+                parsed.path().starts_with("/poppy/")
+                    || parsed.path().starts_with("/oauth/")
                     || parsed.path().starts_with("/api/oauth/")
                     || parsed.path().starts_with("/.well-known/")
             }
             _ => false,
         }
+}
+
+/// Check whether `candidate_url` is an HTTPS URL with the same host and port as `base_url`.
+pub fn is_same_origin_https_url(base_url: &str, candidate_url: &str) -> bool {
+    let (Ok(base), Ok(candidate)) = (Url::parse(base_url), Url::parse(candidate_url)) else {
+        return false;
+    };
+    base.scheme() == "https"
+        && candidate.scheme() == "https"
+        && candidate.fragment().is_none()
+        && candidate.username().is_empty()
+        && candidate.password().is_none()
+        && base.host_str().is_some()
+        && base.host_str() == candidate.host_str()
+        && base.port_or_known_default() == candidate.port_or_known_default()
 }
 
 /// Resolve canonical fetch URL for trusted CIMD documents that redirect on the client host.
@@ -181,6 +202,14 @@ pub fn authorization_server_metadata(
             obj.insert(
                 "client_id_metadata_document_supported".into(),
                 Value::Bool(true),
+            );
+            obj.insert(
+                "token_endpoint_auth_methods_supported".into(),
+                json!(["none", "private_key_jwt"]),
+            );
+            obj.insert(
+                "token_endpoint_auth_signing_alg_values_supported".into(),
+                json!(["ES256", "PS384"]),
             );
         }
     }
@@ -302,6 +331,7 @@ mod tests {
             "https://chatgpt.com/connector/oauth/abc",
             "https://muse.ai/connect/oauth-callback",
             "https://muse.ai/api/hatch/oauth/callback",
+            "https://muse.ai/poppy/callback",
             "https://agent.meta.ai/api/hatch/oauth/callback",
             "https://platform.muse.ai/oauth/credential-test/callback",
             "https://www.cursor.com/agents/mcp/oauth/callback",
@@ -329,6 +359,7 @@ mod tests {
         assert!(is_trusted_cimd_url(
             "https://claude.ai/api/oauth/mcp-oauth-client-metadata"
         ));
+        assert!(is_trusted_cimd_url("https://muse.ai/poppy/agent.json"));
         assert!(is_trusted_cimd_url("https://muse.ai/oauth/client.json"));
         assert!(is_trusted_cimd_url(
             "https://agent.meta.ai/oauth/client.json"
@@ -340,8 +371,60 @@ mod tests {
             canonical_cimd_fetch_url("https://agent.meta.ai/oauth/client.json"),
             "https://muse.ai/oauth/client.json"
         );
+        assert!(!is_trusted_cimd_url("https://muse.ai/poppy/agent.json?x=1"));
+        assert!(!is_trusted_cimd_url(
+            "https://muse.ai/poppy/agent.json#frag"
+        ));
+        assert!(!is_trusted_cimd_url(
+            "https://user@muse.ai/poppy/agent.json"
+        ));
+        assert!(!is_trusted_cimd_url("https://:pw@muse.ai/poppy/agent.json"));
         assert!(!is_trusted_cimd_url(
             "https://evil.example/oauth/client.json"
+        ));
+    }
+
+    #[test]
+    fn same_origin_https_url_enforces_scheme_host_and_port() {
+        assert!(is_same_origin_https_url(
+            "https://muse.ai/poppy/agent.json",
+            "https://muse.ai/poppy/jwks.json"
+        ));
+        assert!(is_same_origin_https_url(
+            "https://muse.ai/poppy/agent.json",
+            "https://MUSE.AI:443/poppy/jwks.json"
+        ));
+        assert!(!is_same_origin_https_url(
+            "http://muse.ai/poppy/agent.json",
+            "https://muse.ai/poppy/jwks.json"
+        ));
+        assert!(!is_same_origin_https_url(
+            "https://muse.ai/poppy/agent.json",
+            "http://muse.ai/poppy/jwks.json"
+        ));
+        assert!(!is_same_origin_https_url(
+            "https://muse.ai/poppy/agent.json",
+            "https://muse.ai/poppy/jwks.json#frag"
+        ));
+        assert!(!is_same_origin_https_url(
+            "https://muse.ai/poppy/agent.json",
+            "https://sub.muse.ai/poppy/jwks.json"
+        ));
+        assert!(!is_same_origin_https_url(
+            "https://muse.ai/poppy/agent.json",
+            "https://evil.example/poppy/jwks.json"
+        ));
+        assert!(!is_same_origin_https_url(
+            "https://muse.ai/poppy/agent.json",
+            "https://muse.ai:8443/poppy/jwks.json"
+        ));
+        assert!(!is_same_origin_https_url(
+            "https://muse.ai/poppy/agent.json",
+            "https://user@muse.ai/poppy/jwks.json"
+        ));
+        assert!(!is_same_origin_https_url(
+            "https://muse.ai/poppy/agent.json",
+            "https://:pw@muse.ai/poppy/jwks.json"
         ));
     }
 
@@ -371,6 +454,26 @@ mod tests {
             json!(true)
         );
         assert_eq!(asm["client_id_metadata_document_supported"], json!(true));
+        assert_eq!(
+            asm["token_endpoint_auth_methods_supported"],
+            json!(["none", "private_key_jwt"])
+        );
+        assert_eq!(
+            asm["token_endpoint_auth_signing_alg_values_supported"],
+            json!(["ES256", "PS384"])
+        );
+
+        let asm_public =
+            authorization_server_metadata("https://initme.com", &["memory:read"], true, false);
+        assert_eq!(
+            asm_public["token_endpoint_auth_methods_supported"],
+            json!(["none"])
+        );
+        assert!(
+            asm_public
+                .get("token_endpoint_auth_signing_alg_values_supported")
+                .is_none()
+        );
 
         let poppy = poppy_metadata(
             "InitMe",
