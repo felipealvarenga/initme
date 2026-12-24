@@ -331,6 +331,7 @@ mod tests {
             "https://chatgpt.com/connector/oauth/abc",
             "https://muse.ai/connect/oauth-callback",
             "https://muse.ai/api/hatch/oauth/callback",
+            "https://muse.ai/poppy/callback",
             "https://agent.meta.ai/api/hatch/oauth/callback",
             "https://platform.muse.ai/oauth/credential-test/callback",
             "https://www.cursor.com/agents/mcp/oauth/callback",
@@ -375,6 +376,10 @@ mod tests {
             "https://muse.ai/poppy/agent.json#frag"
         ));
         assert!(!is_trusted_cimd_url(
+            "https://user@muse.ai/poppy/agent.json"
+        ));
+        assert!(!is_trusted_cimd_url("https://:pw@muse.ai/poppy/agent.json"));
+        assert!(!is_trusted_cimd_url(
             "https://evil.example/oauth/client.json"
         ));
     }
@@ -390,8 +395,16 @@ mod tests {
             "https://MUSE.AI:443/poppy/jwks.json"
         ));
         assert!(!is_same_origin_https_url(
+            "http://muse.ai/poppy/agent.json",
+            "https://muse.ai/poppy/jwks.json"
+        ));
+        assert!(!is_same_origin_https_url(
             "https://muse.ai/poppy/agent.json",
             "http://muse.ai/poppy/jwks.json"
+        ));
+        assert!(!is_same_origin_https_url(
+            "https://muse.ai/poppy/agent.json",
+            "https://muse.ai/poppy/jwks.json#frag"
         ));
         assert!(!is_same_origin_https_url(
             "https://muse.ai/poppy/agent.json",
@@ -408,6 +421,10 @@ mod tests {
         assert!(!is_same_origin_https_url(
             "https://muse.ai/poppy/agent.json",
             "https://user@muse.ai/poppy/jwks.json"
+        ));
+        assert!(!is_same_origin_https_url(
+            "https://muse.ai/poppy/agent.json",
+            "https://:pw@muse.ai/poppy/jwks.json"
         ));
     }
 
