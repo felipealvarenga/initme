@@ -84,6 +84,8 @@ fn is_allowed_https_callback(host: &str, path: &str) -> bool {
         ("claude.ai", "/api/mcp/auth_callback"),
         ("claude.com", "/api/mcp/auth_callback"),
         ("chatgpt.com", "/connector_platform_oauth_redirect"),
+        ("grok.com", "/connectors-oauth-exchange-code"),
+        ("grok.com", "/connectors-oauth-exchange-code/"),
         ("platform.muse.ai", "/oauth/credential-test/callback"),
         ("www.cursor.com", "/agents/mcp/oauth/callback"),
         ("cursor.com", "/agents/mcp/oauth/callback"),
@@ -97,7 +99,7 @@ fn is_allowed_https_callback(host: &str, path: &str) -> bool {
     is_allowed_google_callback(host, path) || is_allowed_muse_callback(host, path)
 }
 
-/// Check whether `raw` matches the allowlisted AI client OAuth callbacks (Claude, `ChatGPT`, Gemini, Meta Muse, Cursor, or RFC 8252 loopback).
+/// Check whether `raw` matches the allowlisted AI client OAuth callbacks (Claude, `ChatGPT`, Gemini, Grok, Meta Muse, Cursor, or RFC 8252 loopback).
 pub fn is_allowed_known_redirect_uri(raw: &str, allow_loopback: bool) -> bool {
     let Ok(parsed) = Url::parse(raw) else {
         return false;
@@ -351,6 +353,8 @@ mod tests {
             "https://claude.com/api/mcp/auth_callback",
             "https://chatgpt.com/connector_platform_oauth_redirect",
             "https://chatgpt.com/connector/oauth/abc",
+            "https://grok.com/connectors-oauth-exchange-code",
+            "https://grok.com/connectors-oauth-exchange-code/",
             "https://vertexaisearch.cloud.google.com/oauth-redirect",
             "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-123",
             "https://oauth-redirect.googleusercontent.com/a/gemini-app",
