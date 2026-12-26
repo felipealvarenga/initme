@@ -388,6 +388,7 @@ async fn oauth_21_pkce_dcr_refresh_and_replay_protection() {
     )
     .await;
     assert_eq!(init["result"]["serverInfo"]["name"], "initme");
+    assert!(init["result"]["capabilities"]["prompts"].is_object());
     assert!(
         init["result"]["instructions"]
             .as_str()
@@ -542,16 +543,62 @@ async fn mcp_tools_end_to_end_with_static_bearer_token() {
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
     )
     .await;
-    let names: Vec<&str> = tools["result"]["tools"]
-        .as_array()
-        .unwrap()
+    let tools_arr = tools["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools_arr
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     assert_eq!(names.len(), 5);
-    for expected in ["search", "read", "capture", "write", "edit"] {
-        assert!(names.contains(&expected), "missing tool {expected}");
+    let disallowed = [
+        "silently",
+        "proactively",
+        "without waiting",
+        "always call",
+        "act as",
+    ];
+    for (name, ro, dest, idem, open) in [
+        ("search", true, false, true, false),
+        ("read", true, false, true, false),
+        ("capture", false, false, false, false),
+        ("write", false, true, false, false),
+        ("edit", false, true, false, false),
+    ] {
+        let tool = tools_arr
+            .iter()
+            .find(|t| t["name"] == name)
+            .expect("missing tool");
+        let title = tool["title"].as_str().unwrap();
+        assert_ne!(title, "");
+        assert_eq!(tool["annotations"]["title"].as_str(), Some(title));
+        assert_eq!(tool["annotations"]["readOnlyHint"], json!(ro));
+        assert_eq!(tool["annotations"]["destructiveHint"], json!(dest));
+        assert_eq!(tool["annotations"]["idempotentHint"], json!(idem));
+        assert_eq!(tool["annotations"]["openWorldHint"], json!(open));
+        let desc_lower = tool["description"].as_str().unwrap().to_ascii_lowercase();
+        assert!(desc_lower.contains("use when") || desc_lower.contains("use for"));
+        assert!(desc_lower.contains("do not use"));
+        for phrase in disallowed {
+            assert!(!desc_lower.contains(phrase));
+        }
     }
+
+    let prompts = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({"jsonrpc": "2.0", "id": 101, "method": "prompts/list"}),
+    )
+    .await;
+    let prompt_names: Vec<&str> = prompts["result"]["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        prompt_names,
+        vec!["load-context", "review-memories", "save-session-summary"]
+    );
 
     // 2. Empty search returns overview with wiki/index.md.
     let overview = mcp_post(
@@ -635,7 +682,81 @@ async fn mcp_tools_end_to_end_with_static_bearer_token() {
     .await;
     let cap_json: Value =
         serde_json::from_str(cap["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cap_json["status"], "saved");
     let cap_path = cap_json["path"].as_str().unwrap().to_string();
+
+    let empty_cap = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 505,
+            "method": "tools/call",
+            "params": {
+                "name": "capture",
+                "arguments": { "title": "Empty", "content": "   " }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(empty_cap["result"]["isError"], true);
+
+    let load_prompt = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 506,
+            "method": "prompts/get",
+            "params": { "name": "load-context", "arguments": { "topic": "quasar" } }
+        }),
+    )
+    .await;
+    assert!(
+        load_prompt["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("quasar insight")
+    );
+
+    let review_prompt = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 507,
+            "method": "prompts/get",
+            "params": { "name": "review-memories", "arguments": {} }
+        }),
+    )
+    .await;
+    assert!(
+        review_prompt["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Rust Brain Launch")
+    );
+
+    let save_prompt = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 508,
+            "method": "prompts/get",
+            "params": { "name": "save-session-summary", "arguments": { "focus": "launch" } }
+        }),
+    )
+    .await;
+    let save_prompt_text = save_prompt["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(save_prompt_text.contains("capture"));
+    assert!(save_prompt_text.contains("launch"));
 
     let cap_read = mcp_post(
         &client,
@@ -912,6 +1033,35 @@ async fn read_only_server_exposes_only_search_and_read() {
     assert_eq!(names.len(), 2);
     assert!(names.contains(&"search"));
     assert!(names.contains(&"read"));
+
+    let ro_prompts = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({"jsonrpc": "2.0", "id": 10, "method": "prompts/list"}),
+    )
+    .await;
+    let ro_prompt_names: Vec<&str> = ro_prompts["result"]["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(ro_prompt_names, vec!["load-context", "review-memories"]);
+
+    let ro_save_prompt = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "prompts/get",
+            "params": { "name": "save-session-summary", "arguments": {} }
+        }),
+    )
+    .await;
+    assert!(ro_save_prompt.get("error").is_some());
 
     // Calling a hidden write tool directly must be rejected.
     let write_attempt = mcp_post(
