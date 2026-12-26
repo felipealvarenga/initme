@@ -55,37 +55,59 @@ pub fn validate_generic_redirect_uri(raw: &str) -> Result<(), String> {
     }
 }
 
-/// Check whether `raw` matches the allowlisted AI client OAuth callbacks (Claude, `ChatGPT`, Meta Muse, Cursor, or RFC 8252 loopback).
+fn is_clean_redirect_url(parsed: &Url) -> bool {
+    parsed.fragment().is_none()
+        && parsed.query().is_none()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+}
+
+fn is_allowed_google_callback(host: &str, path: &str) -> bool {
+    if host == "vertexaisearch.cloud.google.com" {
+        return path == "/oauth-redirect";
+    }
+    if host != "oauth-redirect.googleusercontent.com" {
+        return false;
+    }
+    let valid_prefix = path.starts_with("/r/") || path.starts_with("/a/");
+    valid_prefix && path.len() > 3 && !path.ends_with('/')
+}
+
+fn is_allowed_muse_callback(host: &str, path: &str) -> bool {
+    const PREFIXES: &[&str] = &["/connect/", "/api/hatch/oauth/", "/oauth/", "/poppy/"];
+    matches!(host, "muse.ai" | "agent.meta.ai" | "muse.meta.ai")
+        && PREFIXES.iter().any(|p| path.starts_with(p))
+}
+
+fn is_allowed_https_callback(host: &str, path: &str) -> bool {
+    const EXACT: &[(&str, &str)] = &[
+        ("claude.ai", "/api/mcp/auth_callback"),
+        ("claude.com", "/api/mcp/auth_callback"),
+        ("chatgpt.com", "/connector_platform_oauth_redirect"),
+        ("platform.muse.ai", "/oauth/credential-test/callback"),
+        ("www.cursor.com", "/agents/mcp/oauth/callback"),
+        ("cursor.com", "/agents/mcp/oauth/callback"),
+    ];
+    if EXACT.contains(&(host, path)) {
+        return true;
+    }
+    if host == "chatgpt.com" && path.starts_with("/connector/oauth/") {
+        return true;
+    }
+    is_allowed_google_callback(host, path) || is_allowed_muse_callback(host, path)
+}
+
+/// Check whether `raw` matches the allowlisted AI client OAuth callbacks (Claude, `ChatGPT`, Gemini, Meta Muse, Cursor, or RFC 8252 loopback).
 pub fn is_allowed_known_redirect_uri(raw: &str, allow_loopback: bool) -> bool {
     let Ok(parsed) = Url::parse(raw) else {
         return false;
     };
-    if parsed.fragment().is_some() || parsed.query().is_some() {
+    if !is_clean_redirect_url(&parsed) {
         return false;
     }
     match parsed.scheme() {
-        "https" => {
-            let host = parsed.host_str().unwrap_or("");
-            let path = parsed.path();
-            matches!(
-                (host, path),
-                ("claude.ai" | "claude.com", "/api/mcp/auth_callback")
-                    | ("chatgpt.com", "/connector_platform_oauth_redirect")
-                    | (
-                        "agent.meta.ai" | "muse.ai",
-                        "/api/hatch/oauth/callback" | "/connect/oauth-callback"
-                    )
-                    | ("platform.muse.ai", "/oauth/credential-test/callback")
-                    | (
-                        "www.cursor.com" | "cursor.com",
-                        "/agents/mcp/oauth/callback"
-                    )
-            ) || (host == "chatgpt.com" && path.starts_with("/connector/oauth/"))
-                || (matches!(host, "muse.ai" | "agent.meta.ai" | "muse.meta.ai")
-                    && (path.starts_with("/connect/")
-                        || path.starts_with("/api/hatch/oauth/")
-                        || path.starts_with("/oauth/")
-                        || path.starts_with("/poppy/")))
+        "https" if parsed.port().is_none() => {
+            is_allowed_https_callback(parsed.host_str().unwrap_or(""), parsed.path())
         }
         "http" if allow_loopback => is_loopback_host(parsed.host_str()),
         _ => false,
@@ -329,6 +351,9 @@ mod tests {
             "https://claude.com/api/mcp/auth_callback",
             "https://chatgpt.com/connector_platform_oauth_redirect",
             "https://chatgpt.com/connector/oauth/abc",
+            "https://vertexaisearch.cloud.google.com/oauth-redirect",
+            "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-123",
+            "https://oauth-redirect.googleusercontent.com/a/gemini-app",
             "https://muse.ai/connect/oauth-callback",
             "https://muse.ai/api/hatch/oauth/callback",
             "https://muse.ai/poppy/callback",
@@ -351,6 +376,22 @@ mod tests {
         assert!(!is_allowed_known_redirect_uri(
             "http://127.0.0.1:8080/callback",
             false
+        ));
+        assert!(!is_allowed_known_redirect_uri(
+            "https://oauth-redirect.googleusercontent.com/r/",
+            true
+        ));
+        assert!(!is_allowed_known_redirect_uri(
+            "https://oauth-redirect.googleusercontent.com/other/abc",
+            true
+        ));
+        assert!(!is_allowed_known_redirect_uri(
+            "https://oauth-redirect.googleusercontent.com:8443/r/abc",
+            true
+        ));
+        assert!(!is_allowed_known_redirect_uri(
+            "https://user@vertexaisearch.cloud.google.com/oauth-redirect",
+            true
         ));
     }
 
