@@ -758,6 +758,63 @@ async fn mcp_tools_end_to_end_with_static_bearer_token() {
     assert!(save_prompt_text.contains("capture"));
     assert!(save_prompt_text.contains("launch"));
 
+    let idx_page = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 509,
+            "method": "tools/call",
+            "params": {"name": "read", "arguments": {"path_or_slug": "wiki/index.md"}}
+        }),
+    )
+    .await;
+    let idx_sha =
+        serde_json::from_str::<Value>(idx_page["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap()["sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let large_index = format!("# Index\n\n{}", "index entry line\n".repeat(800));
+    let _ = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 510,
+            "method": "tools/call",
+            "params": {
+                "name": "write",
+                "arguments": {
+                    "path": "wiki/index.md",
+                    "content": large_index,
+                    "expected_sha256": idx_sha
+                }
+            }
+        }),
+    )
+    .await;
+    let large_load = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 511,
+            "method": "prompts/get",
+            "params": { "name": "load-context", "arguments": {} }
+        }),
+    )
+    .await;
+    let large_load_text = large_load["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(large_load_text.contains("Rust Brain Launch"));
+    assert!(large_load_text.contains("## Index (wiki/index.md)"));
+    assert!(large_load_text.contains("Acknowledge briefly"));
+
     let cap_read = mcp_post(
         &client,
         &mcp_url,
@@ -1062,6 +1119,25 @@ async fn read_only_server_exposes_only_search_and_read() {
     )
     .await;
     assert!(ro_save_prompt.get("error").is_some());
+
+    let ro_review_prompt = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "prompts/get",
+            "params": { "name": "review-memories", "arguments": {} }
+        }),
+    )
+    .await;
+    let ro_review_text = ro_review_prompt["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(ro_review_text.contains("Atlas"));
+    assert!(ro_review_text.contains("read-only"));
+    assert!(!ro_review_text.contains("calling `edit` or `write`"));
 
     // Calling a hidden write tool directly must be rejected.
     let write_attempt = mcp_post(

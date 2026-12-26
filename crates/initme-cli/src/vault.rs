@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use initme_core::secrets;
-use jiff::Timestamp;
+use jiff::{Timestamp, ZonedDateTime};
 use rand::Rng;
 use thiserror::Error;
 
@@ -444,9 +444,8 @@ impl Vault {
         if content.trim().is_empty() {
             return Err(VaultError::InvalidPath("content cannot be empty".into()));
         }
-        let now = Timestamp::now();
-        let today = now.strftime("%Y-%m-%d").to_string();
-        let created_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let today = ZonedDateTime::now().date().to_string();
+        let created_iso = Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
         let slug = slugify(&clean_title);
 
         let mut merged_tags = Vec::with_capacity(tags.len() + 1);
