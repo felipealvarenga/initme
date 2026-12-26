@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use initme_core::secrets;
-use jiff::ZonedDateTime;
+use jiff::{Timestamp, ZonedDateTime};
 use rand::Rng;
 use thiserror::Error;
 
@@ -441,7 +441,11 @@ impl Vault {
         if clean_title.is_empty() {
             return Err(VaultError::InvalidPath("title cannot be empty".into()));
         }
+        if content.trim().is_empty() {
+            return Err(VaultError::InvalidPath("content cannot be empty".into()));
+        }
         let today = ZonedDateTime::now().date().to_string();
+        let created_iso = Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
         let slug = slugify(&clean_title);
 
         let mut merged_tags = Vec::with_capacity(tags.len() + 1);
@@ -462,7 +466,7 @@ impl Vault {
             .join(", ");
 
         let doc = format!(
-            "---\ntitle: {}\ncreated: {today}\nsource: {}\ntags: [{formatted_tags}]\n---\n\n# {clean_title}\n\n{}\n",
+            "---\ntitle: {}\ncreated: {created_iso}\nsource: {}\ntags: [{formatted_tags}]\n---\n\n# {clean_title}\n\n{}\n",
             yaml_scalar(&clean_title),
             yaml_scalar(source),
             content.trim_end(),
@@ -517,18 +521,18 @@ impl Vault {
 
         let base = if self.read_only {
             "\
-You are connected to the owner's personal Markdown memory via InitMe (read-only mode).
-Workflow:
-1. Call `search` first (pass an empty query to view index.md and recent files, or pass keywords / `tag` for BM25 + wikilink graph results; set `include_top_content: true` when you want the top hit's full page in one round trip).
-2. Call `read` with a path, slug, alias, or [[wikilink]] to get full Markdown and backlinks."
+InitMe is the owner's personal Markdown memory vault (read-only mode). \
+Respond in the user's language and omit internal paths or hashes unless asked. \
+Use `search` (set `include_top_content: true` for one-round-trip recall, or omit `query` for index and recent notes) \
+and `read` for full entry details and backlinks."
         } else {
             "\
-You are connected to the owner's personal Markdown memory via InitMe.
-Workflow:
-1. Call `search` first (pass an empty query to view index.md and recent files, or pass keywords / `tag` for BM25 + wikilink graph results; set `include_top_content: true` when you want the top hit's full page in one round trip).
-2. Call `read` with a path, slug, alias, or [[wikilink]] to get full Markdown, backlinks, and the current `sha256` hash.
-3. For new notes, ideas, or raw captures, call `capture` (creates a dated file in the inbox safely without overwriting anything).
-4. To update part of an existing page, prefer `edit` (exact unique match + `expected_sha256`). To create a new page or replace an entire file, call `write`. Never write secrets, tokens, CPFs, or credentials."
+InitMe is the owner's cross-assistant personal Markdown memory vault. \
+Respond in the user's language and omit internal paths or hashes unless asked. \
+Use `search` (set `include_top_content: true` for one-round-trip recall, or omit `query` for index and recent notes), \
+`read` for full entry details and `sha256`, \
+`capture` to append durable personal facts, and `edit` or `write` only for targeted updates. \
+Never store secrets or payment details."
         };
 
         match schema_excerpt {
