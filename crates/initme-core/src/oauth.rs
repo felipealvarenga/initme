@@ -62,11 +62,17 @@ fn is_clean_redirect_url(parsed: &Url) -> bool {
         && parsed.password().is_none()
 }
 
+const GOOGLE_OAUTH_REDIRECT_HOSTS: &[&str] = &[
+    "oauth-redirect.googleusercontent.com",
+    "oauth-redirect-sandbox.googleusercontent.com",
+    "oauth-redirect-test.googleusercontent.com",
+];
+
 fn is_allowed_google_callback(host: &str, path: &str) -> bool {
     if host == "vertexaisearch.cloud.google.com" {
         return path == "/oauth-redirect";
     }
-    if host != "oauth-redirect.googleusercontent.com" {
+    if !GOOGLE_OAUTH_REDIRECT_HOSTS.contains(&host) {
         return false;
     }
     let valid_prefix = path.starts_with("/r/") || path.starts_with("/a/");
@@ -358,6 +364,10 @@ mod tests {
             "https://vertexaisearch.cloud.google.com/oauth-redirect",
             "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-123",
             "https://oauth-redirect.googleusercontent.com/a/gemini-app",
+            "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-123",
+            "https://oauth-redirect-sandbox.googleusercontent.com/a/gemini-app",
+            "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp-123",
+            "https://oauth-redirect-test.googleusercontent.com/a/gemini-app",
             "https://muse.ai/connect/oauth-callback",
             "https://muse.ai/api/hatch/oauth/callback",
             "https://muse.ai/poppy/callback",
@@ -395,6 +405,18 @@ mod tests {
         ));
         assert!(!is_allowed_known_redirect_uri(
             "https://user@vertexaisearch.cloud.google.com/oauth-redirect",
+            true
+        ));
+        assert!(!is_allowed_known_redirect_uri(
+            "https://oauth-redirect-evil.googleusercontent.com/r/abc",
+            true
+        ));
+        assert!(!is_allowed_known_redirect_uri(
+            "https://oauth-redirect-sandbox.googleusercontent.com/r/",
+            true
+        ));
+        assert!(!is_allowed_known_redirect_uri(
+            "https://oauth-redirect-test.googleusercontent.com/other/abc",
             true
         ));
     }
