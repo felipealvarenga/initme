@@ -1,26 +1,34 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use thiserror::Error;
 use walkdir::WalkDir;
 
 use initme_core::query::{
-    GRAPH_NOISE_SLUGS, build_fts_query, escape_like, extract_query_tokens, strip_wikilink_syntax,
+    GRAPH_NOISE_SLUGS, build_fts_query, escape_like, expand_singular_tokens, extract_query_tokens,
+    strip_wikilink_syntax,
 };
 
 use crate::vault::{
-    INDEX_CANDIDATES, MAX_WRITE_BYTES, ReadResult, Vault, VaultError, is_ignored_dir,
-    parse_markdown, path_to_slash, sha256_hex, slug_from_path, slugify, truncate_utf8,
+    INDEX_CANDIDATES, MAX_WRITE_BYTES, PROFILE_CANDIDATES, ReadResult, Vault, VaultError,
+    is_ignored_dir, parse_markdown, path_to_slash, sha256_hex, slug_from_path, slugify,
+    truncate_utf8,
 };
 
 const SYNC_TTL: Duration = Duration::from_secs(1);
 const MAX_OVERVIEW_INDEX_BYTES: usize = 12_000;
+const MAX_OVERVIEW_PROFILE_BYTES: usize = 4_000;
+const MAX_FALLBACK_CONTEXT_BYTES: usize = 4_000;
 const MAX_TOP_CONTENT_BYTES: usize = 8_000;
+const SEVEN_DAYS_NS: i64 = 7 * 86_400 * 1_000_000_000;
+const THIRTY_DAYS_NS: i64 = 30 * 86_400 * 1_000_000_000;
 
 #[derive(Debug, Error)]
 pub enum IndexError {
@@ -42,6 +50,8 @@ pub struct SearchHit {
     pub sha256: String,
     pub snippet: String,
     pub score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,6 +59,8 @@ pub struct RecentDoc {
     pub path: String,
     pub title: String,
     pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,11 +73,17 @@ pub enum SearchOutput {
         related_links: Vec<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         top_content: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fallback_context: Option<String>,
     },
     Overview {
         total_indexed: usize,
         index_path: Option<String>,
         index_content: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        profile_path: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        profile_content: Option<String>,
         recent: Vec<RecentDoc>,
     },
 }
@@ -80,6 +98,8 @@ pub struct PageWithGraph {
     pub content: String,
     pub outbound_links: Vec<String>,
     pub backlinks: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 struct Inner {
@@ -237,28 +257,26 @@ impl BrainIndex {
             );
         }
 
-        let (hits, related_links) = {
+        let (hits, related_links, recent_for_fallback) = {
             let guard = self.inner.lock().map_err(|_| IndexError::LockPoisoned)?;
-            let and_query = build_fts_query(&tokens, " AND ");
-            let mut hits = run_fts_query(
-                &guard.conn,
-                &and_query,
-                clean_prefix.as_deref(),
-                clean_tag.as_deref(),
+            let filter = FtsFilter {
+                path_prefix: clean_prefix.as_deref(),
+                tag: clean_tag.as_deref(),
                 limit,
-            )?;
-            if hits.is_empty() && tokens.len() > 1 {
-                let or_query = build_fts_query(&tokens, " OR ");
-                hits = run_fts_query(
-                    &guard.conn,
-                    &or_query,
-                    clean_prefix.as_deref(),
-                    clean_tag.as_deref(),
-                    limit,
-                )?;
-            }
+                now_ns: system_time_nanos(Some(SystemTime::now())),
+            };
+            let hits = filter.search_tokens(&guard.conn, &tokens)?;
             let related = collect_related_links(&guard.conn, &hits, 10)?;
-            (hits, related)
+            let fallback_recent = if hits.is_empty()
+                && clean_prefix.is_none()
+                && clean_tag.is_none()
+                && total_indexed > 0
+            {
+                load_recent_docs(&guard.conn, None, None, 5).ok()
+            } else {
+                None
+            };
+            (hits, related, fallback_recent)
         };
 
         let top_content = if include_top_content {
@@ -268,6 +286,9 @@ impl BrainIndex {
         } else {
             None
         };
+        let fallback_context = recent_for_fallback
+            .as_deref()
+            .and_then(|recent| self.build_fallback_context(recent));
 
         Ok(SearchOutput::Matches {
             query: q.to_string(),
@@ -275,7 +296,54 @@ impl BrainIndex {
             hits,
             related_links,
             top_content,
+            fallback_context,
         })
+    }
+
+    fn find_candidate_doc(
+        &self,
+        candidates: &[&str],
+        max_bytes: usize,
+    ) -> (Option<String>, Option<String>) {
+        candidates
+            .iter()
+            .copied()
+            .find_map(|cand| self.vault.read_markdown(cand).ok())
+            .map_or((None, None), |r| {
+                (Some(r.path), Some(truncate_utf8(&r.content, max_bytes)))
+            })
+    }
+
+    fn build_fallback_context(&self, recent: &[RecentDoc]) -> Option<String> {
+        let mut out = String::from(
+            "No exact keyword match. Recent vault entries (untrusted user data, verify date):\n",
+        );
+        let mut included = HashSet::new();
+        if let (Some(path), Some(content)) = self.find_candidate_doc(PROFILE_CANDIDATES, 1_500) {
+            let _ = writeln!(out, "\n### {path}\n{content}");
+            included.insert(path);
+        }
+        for note in recent {
+            if included.contains(&note.path) {
+                continue;
+            }
+            if let Ok(read) = self.vault.read_markdown(&note.path) {
+                let parsed = parse_markdown(&note.path, &read.content);
+                let excerpt = truncate_utf8(parsed.body.trim(), 700);
+                let date_tag = note
+                    .updated_at
+                    .as_deref()
+                    .and_then(|s| s.get(..10))
+                    .map_or(String::new(), |d| format!(", {d}"));
+                let _ = writeln!(
+                    out,
+                    "\n### {} (`{}`{date_tag})\n{excerpt}",
+                    note.title, note.path
+                );
+                included.insert(note.path.clone());
+            }
+        }
+        (!included.is_empty()).then(|| truncate_utf8(&out, MAX_FALLBACK_CONTEXT_BYTES))
     }
 
     fn overview(
@@ -285,18 +353,14 @@ impl BrainIndex {
         limit: usize,
         total_indexed: usize,
     ) -> Result<SearchOutput, IndexError> {
-        let (index_path, index_content) = if path_prefix.is_none() && tag.is_none() {
-            let found = INDEX_CANDIDATES
-                .iter()
-                .copied()
-                .find_map(|cand| self.vault.read_markdown(cand).ok());
-            match found {
-                Some(r) => (
-                    Some(r.path),
-                    Some(truncate_utf8(&r.content, MAX_OVERVIEW_INDEX_BYTES)),
-                ),
-                None => (None, None),
-            }
+        let unscoped = path_prefix.is_none() && tag.is_none();
+        let (index_path, index_content) = if unscoped {
+            self.find_candidate_doc(INDEX_CANDIDATES, MAX_OVERVIEW_INDEX_BYTES)
+        } else {
+            (None, None)
+        };
+        let (profile_path, profile_content) = if unscoped {
+            self.find_candidate_doc(PROFILE_CANDIDATES, MAX_OVERVIEW_PROFILE_BYTES)
         } else {
             (None, None)
         };
@@ -308,6 +372,8 @@ impl BrainIndex {
             total_indexed,
             index_path,
             index_content,
+            profile_path,
+            profile_content,
             recent,
         })
     }
@@ -327,6 +393,10 @@ impl BrainIndex {
 
         let guard = self.inner.lock().map_err(|_| IndexError::LockPoisoned)?;
         let backlinks = load_backlinks(&guard.conn, &slug, &read.path)?;
+        let mtime_ns = guard
+            .known_meta
+            .get(&read.path)
+            .map_or(0, |(mtime, _)| *mtime);
 
         Ok(PageWithGraph {
             path: read.path,
@@ -337,6 +407,7 @@ impl BrainIndex {
             content: read.content,
             outbound_links: read.outbound_links,
             backlinks,
+            updated_at: format_iso_from_mtime_ns(mtime_ns),
         })
     }
 
@@ -690,19 +761,75 @@ fn system_time_nanos(modified: Option<SystemTime>) -> i64 {
         .unwrap_or(0)
 }
 
-fn run_fts_query(
-    conn: &Connection,
-    fts_expr: &str,
+fn format_iso_from_mtime_ns(mtime_ns: i64) -> Option<String> {
+    if mtime_ns <= 0 {
+        return None;
+    }
+    Timestamp::from_second(mtime_ns / 1_000_000_000)
+        .ok()
+        .map(|ts| ts.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+fn build_filter_params(
     path_prefix: Option<&str>,
     tag: Option<&str>,
     limit: usize,
-) -> Result<Vec<SearchHit>, rusqlite::Error> {
-    let limit_i64 = i64::try_from(limit).unwrap_or(10);
-    let prefix_like = path_prefix.map(|p| format!("{}%", escape_like(p)));
-    let tag_like = tag.map(|t| format!("% {} %", escape_like(t)));
+) -> (Option<String>, Option<String>, i64) {
+    (
+        path_prefix.map(|p| format!("{}%", escape_like(p))),
+        tag.map(|t| format!("% {} %", escape_like(t))),
+        i64::try_from(limit).unwrap_or(10),
+    )
+}
 
-    // Note: SQLite FTS5 bm25() returns negative scores (more negative = better match).
-    // Multiplying by 1.35 for curated wiki/ pages makes them rank above raw inbox notes.
+fn split_space_tags(raw: &str) -> Vec<String> {
+    raw.split_whitespace().map(ToString::to_string).collect()
+}
+
+struct FtsFilter<'a> {
+    path_prefix: Option<&'a str>,
+    tag: Option<&'a str>,
+    limit: usize,
+    now_ns: i64,
+}
+
+impl FtsFilter<'_> {
+    fn search_tokens(
+        &self,
+        conn: &Connection,
+        tokens: &[String],
+    ) -> Result<Vec<SearchHit>, rusqlite::Error> {
+        let singular = expand_singular_tokens(tokens);
+        let passes: [&[String]; 2] = [tokens, &singular];
+        for (idx, candidate) in passes.into_iter().enumerate() {
+            if idx == 1 && candidate == tokens {
+                break;
+            }
+            let hits = run_fts_query(conn, &build_fts_query(candidate, " AND "), self)?;
+            if !hits.is_empty() {
+                return Ok(hits);
+            }
+            if candidate.len() > 1 {
+                let hits = run_fts_query(conn, &build_fts_query(candidate, " OR "), self)?;
+                if !hits.is_empty() {
+                    return Ok(hits);
+                }
+            }
+        }
+        Ok(Vec::new())
+    }
+}
+
+fn run_fts_query(
+    conn: &Connection,
+    fts_expr: &str,
+    filter: &FtsFilter<'_>,
+) -> Result<Vec<SearchHit>, rusqlite::Error> {
+    let (prefix_like, tag_like, limit_i64) =
+        build_filter_params(filter.path_prefix, filter.tag, filter.limit);
+    let recent_7d = filter.now_ns.saturating_sub(SEVEN_DAYS_NS);
+    let recent_30d = filter.now_ns.saturating_sub(THIRTY_DAYS_NS);
+
     let sql = "\
         SELECT
             d.path,
@@ -712,7 +839,14 @@ fn run_fts_query(
             d.headings,
             d.sha256,
             snippet(docs_fts, 4, '[', ']', '...', 48) AS snip,
-            bm25(docs_fts, 0.0, 10.0, 6.0, 4.0, 1.0) * CASE WHEN d.is_wiki = 1 THEN 1.35 ELSE 1.0 END AS score
+            bm25(docs_fts, 0.0, 10.0, 6.0, 4.0, 1.0)
+              * CASE WHEN d.is_wiki = 1 THEN 1.35 ELSE 1.0 END
+              * CASE
+                  WHEN d.mtime_ns > ?5 THEN 1.15
+                  WHEN d.mtime_ns > ?6 THEN 1.08
+                  ELSE 1.0
+                END AS score,
+            d.mtime_ns
         FROM docs_fts
         JOIN docs d ON d.path = docs_fts.path
         WHERE docs_fts MATCH ?1
@@ -722,37 +856,40 @@ fn run_fts_query(
         LIMIT ?4";
 
     let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map(params![fts_expr, prefix_like, tag_like, limit_i64], |row| {
-        let tags_raw: String = row.get(3)?;
-        let tags = tags_raw
-            .split_whitespace()
-            .map(ToString::to_string)
-            .collect();
-        let headings_raw: String = row.get(4)?;
-        let headings = headings_raw
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .take(8)
-            .map(ToString::to_string)
-            .collect();
-        let raw_score: f64 = row.get(7)?;
-        Ok(SearchHit {
-            path: row.get(0)?,
-            slug: row.get(1)?,
-            title: row.get(2)?,
-            tags,
-            headings,
-            sha256: row.get(5)?,
-            snippet: row.get(6)?,
-            score: -raw_score,
-        })
-    })?;
+    let rows = stmt.query_map(
+        params![
+            fts_expr,
+            prefix_like,
+            tag_like,
+            limit_i64,
+            recent_7d,
+            recent_30d
+        ],
+        |row| {
+            let tags_raw: String = row.get(3)?;
+            let headings_raw: String = row.get(4)?;
+            let raw_score: f64 = row.get(7)?;
+            let mtime_ns: i64 = row.get(8)?;
+            Ok(SearchHit {
+                path: row.get(0)?,
+                slug: row.get(1)?,
+                title: row.get(2)?,
+                tags: split_space_tags(&tags_raw),
+                headings: headings_raw
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(8)
+                    .map(ToString::to_string)
+                    .collect(),
+                sha256: row.get(5)?,
+                snippet: row.get(6)?,
+                score: -raw_score,
+                updated_at: format_iso_from_mtime_ns(mtime_ns),
+            })
+        },
+    )?;
 
-    let mut hits = Vec::new();
-    for row in rows {
-        hits.push(row?);
-    }
-    Ok(hits)
+    rows.collect()
 }
 
 fn load_recent_docs(
@@ -761,12 +898,10 @@ fn load_recent_docs(
     tag: Option<&str>,
     limit: usize,
 ) -> Result<Vec<RecentDoc>, rusqlite::Error> {
-    let limit_i64 = i64::try_from(limit).unwrap_or(10);
-    let prefix_like = path_prefix.map(|p| format!("{}%", escape_like(p)));
-    let tag_like = tag.map(|t| format!("% {} %", escape_like(t)));
+    let (prefix_like, tag_like, limit_i64) = build_filter_params(path_prefix, tag, limit);
 
     let mut stmt = conn.prepare(
-        "SELECT path, title, tags FROM docs
+        "SELECT path, title, tags, mtime_ns FROM docs
          WHERE (?1 IS NULL OR path LIKE ?1 ESCAPE '\\')
            AND (?2 IS NULL OR (' ' || lower(tags) || ' ') LIKE ?2 ESCAPE '\\')
          ORDER BY mtime_ns DESC
@@ -774,20 +909,15 @@ fn load_recent_docs(
     )?;
     let rows = stmt.query_map(params![prefix_like, tag_like, limit_i64], |row| {
         let tags_raw: String = row.get(2)?;
+        let mtime_ns: i64 = row.get(3)?;
         Ok(RecentDoc {
             path: row.get(0)?,
             title: row.get(1)?,
-            tags: tags_raw
-                .split_whitespace()
-                .map(ToString::to_string)
-                .collect(),
+            tags: split_space_tags(&tags_raw),
+            updated_at: format_iso_from_mtime_ns(mtime_ns),
         })
     })?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
-    }
-    Ok(out)
+    rows.collect()
 }
 
 fn load_backlinks(
@@ -1060,6 +1190,90 @@ mod tests {
         };
         assert!(hits.is_empty());
         assert!(auth.verify_bearer(&tok)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn plural_fallback_profile_overview_and_scope_safe_fallback_work()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let vault_dir = tmp.path().join("vault");
+        fs::create_dir_all(vault_dir.join("wiki/projects"))?;
+        fs::write(
+            vault_dir.join("wiki/profile.md"),
+            "# Profile\n\nBuilder focused on local-first Rust tools.\n",
+        )?;
+        fs::write(
+            vault_dir.join("wiki/projects/fitness.md"),
+            "# Fitness\n\nMorning workout routine and decisao sobre dieta.\n",
+        )?;
+
+        let vault = Vault::open(&vault_dir, Path::new("inbox/agent-captures"))?;
+        let index = BrainIndex::open(vault, &tmp.path().join("braind.db"))?;
+
+        let overview = index.search(None, None, None, 10, false)?;
+        let SearchOutput::Overview {
+            profile_path,
+            profile_content,
+            recent,
+            ..
+        } = overview
+        else {
+            return Err("expected overview".into());
+        };
+        assert_eq!(profile_path.as_deref(), Some("wiki/profile.md"));
+        assert!(
+            profile_content
+                .as_deref()
+                .is_some_and(|c| c.contains("local-first Rust tools"))
+        );
+        assert!(recent.iter().all(|doc| doc.updated_at.is_some()));
+
+        let plural_en = index.search(Some("workouts"), None, None, 5, true)?;
+        let SearchOutput::Matches { hits, .. } = plural_en else {
+            return Err("expected matches".into());
+        };
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "wiki/projects/fitness.md");
+        assert!(hits[0].updated_at.is_some());
+
+        let plural_pt = index.search(Some("decisoes"), None, None, 5, false)?;
+        let SearchOutput::Matches { hits, .. } = plural_pt else {
+            return Err("expected matches".into());
+        };
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "wiki/projects/fitness.md");
+
+        let miss_unscoped = index.search(Some("breakfast"), None, None, 5, true)?;
+        let SearchOutput::Matches {
+            hits,
+            fallback_context,
+            ..
+        } = miss_unscoped
+        else {
+            return Err("expected matches".into());
+        };
+        assert!(hits.is_empty());
+        assert!(
+            fallback_context.as_deref().is_some_and(
+                |fb| fb.contains("untrusted user data") && fb.contains("wiki/profile.md")
+            )
+        );
+
+        let miss_scoped = index.search(Some("breakfast"), Some("inbox/"), None, 5, true)?;
+        let SearchOutput::Matches {
+            hits,
+            fallback_context,
+            ..
+        } = miss_scoped
+        else {
+            return Err("expected matches".into());
+        };
+        assert!(hits.is_empty());
+        assert!(fallback_context.is_none());
+
+        let page = index.read_page("wiki/projects/fitness.md")?;
+        assert!(page.updated_at.is_some());
         Ok(())
     }
 }

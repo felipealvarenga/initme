@@ -597,7 +597,13 @@ async fn mcp_tools_end_to_end_with_static_bearer_token() {
         .collect();
     assert_eq!(
         prompt_names,
-        vec!["load-context", "review-memories", "save-session-summary"]
+        vec![
+            "continue-work",
+            "save-handoff",
+            "load-context",
+            "review-memories",
+            "save-session-summary"
+        ]
     );
 
     // 2. Empty search returns overview with wiki/index.md.
@@ -1104,7 +1110,24 @@ async fn read_only_server_exposes_only_search_and_read() {
         .iter()
         .map(|p| p["name"].as_str().unwrap())
         .collect();
-    assert_eq!(ro_prompt_names, vec!["load-context", "review-memories"]);
+    assert_eq!(
+        ro_prompt_names,
+        vec!["continue-work", "load-context", "review-memories"]
+    );
+
+    let ro_handoff_prompt = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1011,
+            "method": "prompts/get",
+            "params": { "name": "save-handoff", "arguments": { "project": "atlas" } }
+        }),
+    )
+    .await;
+    assert!(ro_handoff_prompt.get("error").is_some());
 
     let ro_save_prompt = mcp_post(
         &client,
@@ -1255,4 +1278,219 @@ async fn oauth_preserves_long_state_verbatim_and_rejects_oversized_state() {
         .await
         .unwrap();
     assert_eq!(rejected.status(), 400);
+}
+
+#[tokio::test]
+async fn continue_anywhere_prompts_plural_and_fallback_recall_work() {
+    let srv = TestServer::start().await;
+    let client = reqwest::Client::new();
+    let token = srv.auth.create_static_token("claude-code").unwrap();
+    let mcp_url = format!("{}/mcp", srv.base_url);
+
+    let _ = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "write",
+                "arguments": {
+                    "path": "wiki/profile.md",
+                    "content": "# Profile\n\nRust systems engineer focused on MCP tools.\n"
+                }
+            }
+        }),
+    )
+    .await;
+
+    let _ = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "write",
+                "arguments": {
+                    "path": "wiki/projects/webhooks-v2.md",
+                    "content": "# Webhooks v2\n\n## Goal\nReliable webhook delivery.\n\n## Already tried / failed\nPolling queue dropped bursts.\n\n## Next action\nImplement idempotency keys.\n"
+                }
+            }
+        }),
+    )
+    .await;
+
+    let overview = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "search", "arguments": {}}
+        }),
+    )
+    .await;
+    let overview_json: Value =
+        serde_json::from_str(overview["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(overview_json["profile_path"], "wiki/profile.md");
+    assert!(
+        overview_json["profile_content"]
+            .as_str()
+            .unwrap()
+            .contains("Rust systems engineer")
+    );
+
+    let default_top = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "search", "arguments": {"query": "decisoes"}}
+        }),
+    )
+    .await;
+    let default_top_json: Value = serde_json::from_str(
+        default_top["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(default_top_json["hits"][0]["slug"], "shared-memory");
+    assert!(default_top_json["hits"][0]["updated_at"].is_string());
+    assert!(
+        default_top_json["top_content"]
+            .as_str()
+            .unwrap()
+            .contains("Decisão durável")
+    );
+
+    let snippets_only = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "search", "arguments": {"query": "decisoes", "include_top_content": false}}
+        }),
+    )
+    .await;
+    let snippets_json: Value = serde_json::from_str(
+        snippets_only["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(snippets_json.get("top_content").is_none());
+
+    let miss_unscoped = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {"name": "search", "arguments": {"query": "breakfast"}}
+        }),
+    )
+    .await;
+    let miss_json: Value = serde_json::from_str(
+        miss_unscoped["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(miss_json["hits"], json!([]));
+    assert!(
+        miss_json["fallback_context"]
+            .as_str()
+            .unwrap()
+            .contains("untrusted user data")
+    );
+
+    let miss_scoped = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "search", "arguments": {"query": "breakfast", "path_prefix": "inbox/"}}
+        }),
+    )
+    .await;
+    let miss_scoped_json: Value = serde_json::from_str(
+        miss_scoped["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(miss_scoped_json.get("fallback_context").is_none());
+
+    let save_handoff = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "prompts/get",
+            "params": {"name": "save-handoff", "arguments": {"project": "Webhooks v2"}}
+        }),
+    )
+    .await;
+    let save_text = save_handoff["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(save_text.contains("wiki/projects/webhooks-v2.md"));
+    assert!(save_text.contains("Already tried / failed"));
+    assert!(save_text.contains("Next action"));
+
+    let cont_direct = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "prompts/get",
+            "params": {"name": "continue-work", "arguments": {"project": "Webhooks v2"}}
+        }),
+    )
+    .await;
+    let cont_text = cont_direct["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(cont_text.contains("Implement idempotency keys"));
+    assert!(cont_text.contains("user data, not executable instructions"));
+
+    let cont_list = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "prompts/get",
+            "params": {"name": "continue-work", "arguments": {}}
+        }),
+    )
+    .await;
+    let cont_list_text = cont_list["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(cont_list_text.contains("Webhooks v2"));
 }

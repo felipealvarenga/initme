@@ -1,4 +1,5 @@
 pub const INDEX_CANDIDATES: &[&str] = &["wiki/index.md", "index.md"];
+pub const PROFILE_CANDIDATES: &[&str] = &["wiki/profile.md", "profile.md"];
 pub const GRAPH_NOISE_SLUGS: &[&str] = &["index", "schema", "log"];
 
 pub const STOPWORDS: &[&str] = &[
@@ -77,6 +78,46 @@ pub fn escape_like(raw: &str) -> String {
         .replace('_', "\\_")
 }
 
+/// Normalize English and Portuguese plural/inflected query tokens to singular stems for FTS fallback.
+pub fn expand_singular_tokens(tokens: &[String]) -> Vec<String> {
+    tokens
+        .iter()
+        .map(|tok| singular_stem(tok).unwrap_or_else(|| tok.clone()))
+        .collect()
+}
+
+fn singular_stem(token: &str) -> Option<String> {
+    const RULES: &[(&str, &str)] = &[
+        ("ões", "ao"),
+        ("oes", "ao"),
+        ("ães", "ao"),
+        ("aes", "ao"),
+        ("éis", "el"),
+        ("eis", "el"),
+        ("ais", "al"),
+        ("óis", "ol"),
+        ("ois", "ol"),
+        ("ens", "em"),
+        ("ies", "y"),
+        ("ches", "ch"),
+        ("shes", "sh"),
+        ("xes", "x"),
+        ("zes", "z"),
+        ("s", ""),
+    ];
+    if token.chars().count() < 4 {
+        return None;
+    }
+    for &(suffix, replacement) in RULES {
+        if let Some(stem) = token.strip_suffix(suffix)
+            && stem.chars().count() + replacement.chars().count() >= 3
+        {
+            return Some(format!("{stem}{replacement}"));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,5 +131,21 @@ mod tests {
         assert_eq!(extract_query_tokens("to be or not"), vec!["not"]);
         assert_eq!(extract_query_tokens("to be"), vec!["to", "be"]);
         assert_eq!(strip_wikilink_syntax("[[page#sec|Label]]"), "page");
+    }
+
+    #[test]
+    fn expands_en_and_pt_plural_tokens() {
+        let tokens: Vec<String> = [
+            "decisoes", "viagens", "projetos", "stories", "boxes", "workouts", "rust", "bus",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            expand_singular_tokens(&tokens),
+            vec![
+                "decisao", "viagem", "projeto", "story", "box", "workout", "rust", "bus"
+            ]
+        );
     }
 }

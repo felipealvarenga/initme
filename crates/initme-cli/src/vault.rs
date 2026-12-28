@@ -11,7 +11,7 @@ use thiserror::Error;
 pub use initme_core::markdown::{
     ParsedMarkdown, parse_markdown, sha256_hex, slug_from_path, slugify, truncate_utf8, yaml_scalar,
 };
-pub use initme_core::query::INDEX_CANDIDATES;
+pub use initme_core::query::{INDEX_CANDIDATES, PROFILE_CANDIDATES};
 
 /// Maximum single Markdown payload accepted on write or indexing (1 MiB).
 pub const MAX_WRITE_BYTES: usize = 1_048_576;
@@ -521,17 +521,17 @@ impl Vault {
 
         let base = if self.read_only {
             "\
-InitMe is the owner's personal Markdown memory vault (read-only mode). \
+InitMe is the owner's cross-assistant continuity and personal Markdown memory vault (read-only mode). \
 Respond in the user's language and omit internal paths or hashes unless asked. \
-Use `search` (set `include_top_content: true` for one-round-trip recall, or omit `query` for index and recent notes) \
+Use `search` (includes top match content by default; pass `include_top_content: false` for snippets only, or omit `query` for profile, index, and recent entries) \
 and `read` for full entry details and backlinks."
         } else {
             "\
-InitMe is the owner's cross-assistant personal Markdown memory vault. \
+InitMe is the owner's cross-assistant continuity and personal Markdown memory vault. \
 Respond in the user's language and omit internal paths or hashes unless asked. \
-Use `search` (set `include_top_content: true` for one-round-trip recall, or omit `query` for index and recent notes), \
+Use `search` (includes top match content by default; pass `include_top_content: false` for snippets only, or omit `query` for profile, index, and recent entries), \
 `read` for full entry details and `sha256`, \
-`capture` to append durable personal facts, and `edit` or `write` only for targeted updates. \
+`capture` for durable personal facts, and `edit` or `write` to update rolling project handoffs (`wiki/projects/<slug>.md`) or `wiki/profile.md` in place. \
 Never store secrets or payment details."
         };
 
