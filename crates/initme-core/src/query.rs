@@ -97,7 +97,8 @@ fn singular_stem(token: &str) -> Option<String> {
         ("ais", "al"),
         ("óis", "ol"),
         ("ois", "ol"),
-        ("ens", "em"),
+        ("gens", "gem"),
+        ("vens", "vem"),
         ("ies", "y"),
         ("ches", "ch"),
         ("shes", "sh"),
@@ -136,7 +137,17 @@ mod tests {
     #[test]
     fn expands_en_and_pt_plural_tokens() {
         let tokens: Vec<String> = [
-            "decisoes", "viagens", "projetos", "stories", "boxes", "workouts", "rust", "bus",
+            "decisoes",
+            "viagens",
+            "mensagens",
+            "projetos",
+            "stories",
+            "boxes",
+            "workouts",
+            "tokens",
+            "screens",
+            "rust",
+            "bus",
         ]
         .into_iter()
         .map(String::from)
@@ -144,7 +155,8 @@ mod tests {
         assert_eq!(
             expand_singular_tokens(&tokens),
             vec![
-                "decisao", "viagem", "projeto", "story", "box", "workout", "rust", "bus"
+                "decisao", "viagem", "mensagem", "projeto", "story", "box", "workout", "token",
+                "screen", "rust", "bus"
             ]
         );
     }

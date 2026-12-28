@@ -1493,4 +1493,46 @@ async fn continue_anywhere_prompts_plural_and_fallback_recall_work() {
         .as_str()
         .unwrap();
     assert!(cont_list_text.contains("Webhooks v2"));
+
+    let long_handoff = format!(
+        "# Long Project\n\n## Goal\nKeep both start and end.\n\n## Already tried / failed\n{}\n## Next action\nShip final cutover safely.\n",
+        "Debugging attempt with accented note decisão.\n".repeat(320)
+    );
+    assert!(long_handoff.len() > 14_000);
+    let _ = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "write",
+                "arguments": {
+                    "path": "wiki/projects/long-project.md",
+                    "content": long_handoff
+                }
+            }
+        }),
+    )
+    .await;
+    let cont_long = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "prompts/get",
+            "params": {"name": "continue-work", "arguments": {"project": "long-project"}}
+        }),
+    )
+    .await;
+    let cont_long_text = cont_long["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(cont_long_text.contains("Keep both start and end."));
+    assert!(cont_long_text.contains("Ship final cutover safely."));
+    assert!(cont_long_text.contains("wiki/projects/long-project.md"));
 }
