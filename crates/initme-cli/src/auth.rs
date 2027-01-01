@@ -1155,6 +1155,56 @@ pub async fn oauth_register(
     }
 }
 
+struct ValidatedAuthorizeQuery {
+    client_id: String,
+    redirect_uri: String,
+    code_challenge: String,
+    state: Option<String>,
+    resource: Option<String>,
+}
+
+fn validate_authorize_query(
+    auth: &AuthStore,
+    q: AuthorizeQuery,
+) -> Result<ValidatedAuthorizeQuery, &'static str> {
+    if q.response_type.as_deref() != Some("code") {
+        return Err("response_type must be 'code'");
+    }
+    if q.code_challenge_method.as_deref() != Some("S256") {
+        return Err("code_challenge_method must be 'S256'");
+    }
+    let challenge = q
+        .code_challenge
+        .as_deref()
+        .map(str::trim)
+        .ok_or("missing code_challenge")?;
+    if !is_valid_pkce_token(challenge) {
+        return Err("invalid code_challenge format");
+    }
+    let client_id = q
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .ok_or("missing client_id")?;
+    let redirect_uri = q
+        .redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .ok_or("missing redirect_uri")?;
+    if let Some(res) = q.resource.as_deref().filter(|s| !s.trim().is_empty())
+        && !auth.is_valid_resource(res)
+    {
+        return Err("invalid resource parameter");
+    }
+    Ok(ValidatedAuthorizeQuery {
+        client_id: client_id.to_string(),
+        redirect_uri: redirect_uri.to_string(),
+        code_challenge: challenge.to_string(),
+        state: q.state,
+        resource: q.resource.filter(|s| !s.trim().is_empty()),
+    })
+}
+
 pub async fn oauth_authorize_get(
     State(auth): State<AuthStore>,
     Query(q): Query<AuthorizeQuery>,
@@ -1178,34 +1228,12 @@ pub async fn oauth_authorize_get(
         }
     }
 
-    if q.response_type.as_deref() != Some("code") {
-        return plain_error_html(StatusCode::BAD_REQUEST, "response_type must be 'code'");
-    }
-    if q.code_challenge_method.as_deref() != Some("S256") {
-        return plain_error_html(
-            StatusCode::BAD_REQUEST,
-            "code_challenge_method must be 'S256'",
-        );
-    }
-    let Some(challenge) = q.code_challenge.as_deref().map(str::trim) else {
-        return plain_error_html(StatusCode::BAD_REQUEST, "missing code_challenge");
+    let valid = match validate_authorize_query(&auth, q) {
+        Ok(valid) => valid,
+        Err(msg) => return plain_error_html(StatusCode::BAD_REQUEST, msg),
     };
-    if !is_valid_pkce_token(challenge) {
-        return plain_error_html(StatusCode::BAD_REQUEST, "invalid code_challenge format");
-    }
-    let Some(client_id) = q.client_id.as_deref().map(str::trim) else {
-        return plain_error_html(StatusCode::BAD_REQUEST, "missing client_id");
-    };
-    let Some(redirect_uri) = q.redirect_uri.as_deref().map(str::trim) else {
-        return plain_error_html(StatusCode::BAD_REQUEST, "missing redirect_uri");
-    };
-    if let Some(res) = q.resource.as_deref().filter(|s| !s.trim().is_empty())
-        && !auth.is_valid_resource(res)
-    {
-        return plain_error_html(StatusCode::BAD_REQUEST, "invalid resource parameter");
-    }
 
-    let cid_owned = client_id.to_string();
+    let cid_owned = valid.client_id.clone();
     let auth_lookup = auth.clone();
     let client_row = tokio::task::spawn_blocking(move || auth_lookup.lookup_client(&cid_owned))
         .await
@@ -1217,30 +1245,33 @@ pub async fn oauth_authorize_get(
     let Some((client_name, allowed_uris)) = client_row else {
         return plain_error_html(StatusCode::BAD_REQUEST, "unknown client_id");
     };
-    if !allowed_uris.iter().any(|u| u == redirect_uri) {
+    if !allowed_uris
+        .iter()
+        .any(|u| oauth::redirect_uri_matches_registered(u, &valid.redirect_uri))
+    {
         return plain_error_html(StatusCode::BAD_REQUEST, "unregistered redirect_uri");
     }
 
-    if let Some(st) = q.state.as_deref()
+    if let Some(st) = valid.state.as_deref()
         && st.chars().count() > MAX_STATE_LEN
     {
         tracing::warn!(
-            client_id,
+            client_id = %valid.client_id,
             state_len = st.len(),
             "rejected oauth authorize: state exceeds max length"
         );
         return plain_error_html(StatusCode::BAD_REQUEST, "state parameter too long");
     }
 
-    let state_len = q.state.as_deref().map_or(0, str::len);
+    let state_len = valid.state.as_deref().map_or(0, str::len);
     let pending = PendingAuth {
-        client_id: client_id.to_string(),
+        client_id: valid.client_id.clone(),
         client_name: client_name.clone(),
-        redirect_uri: redirect_uri.to_string(),
-        code_challenge: challenge.to_string(),
-        state: q.state,
+        redirect_uri: valid.redirect_uri.clone(),
+        code_challenge: valid.code_challenge,
+        state: valid.state,
         scope: "brain".to_string(),
-        resource: q.resource.filter(|s| !s.trim().is_empty()),
+        resource: valid.resource,
         expires_at: unix_now() + PENDING_AUTH_TTL_SECS,
     };
 
@@ -1259,12 +1290,18 @@ pub async fn oauth_authorize_get(
     };
 
     tracing::info!(
-        client_id,
+        client_id = %valid.client_id,
         client = %client_name,
         state_len,
         "oauth authorize page served"
     );
-    render_consent_page(&client_name, redirect_uri, &csrf, auth.is_read_only(), None)
+    render_consent_page(
+        &client_name,
+        &valid.redirect_uri,
+        &csrf,
+        auth.is_read_only(),
+        None,
+    )
 }
 
 pub async fn oauth_authorize_post(

@@ -85,6 +85,25 @@ fn is_allowed_muse_callback(host: &str, path: &str) -> bool {
         && PREFIXES.iter().any(|p| path.starts_with(p))
 }
 
+fn parse_clean_url(raw: &str) -> Option<Url> {
+    let parsed = Url::parse(raw).ok()?;
+    is_clean_redirect_url(&parsed).then_some(parsed)
+}
+
+const EXACT_TRUSTED_CIMD: &[(&str, &str)] = &[
+    ("opencode.ai", "/oauth/opencode/client.json"),
+    ("vscode.dev", "/oauth/client-metadata.json"),
+    ("insiders.vscode.dev", "/oauth/client-metadata.json"),
+];
+
+fn is_trusted_muse_cimd(host: &str, path: &str) -> bool {
+    const PREFIXES: &[&str] = &["/poppy/", "/oauth/", "/api/oauth/", "/.well-known/"];
+    matches!(
+        host,
+        "muse.ai" | "agent.meta.ai" | "platform.muse.ai" | "muse.meta.ai"
+    ) && PREFIXES.iter().any(|p| path.starts_with(p))
+}
+
 fn is_allowed_https_callback(host: &str, path: &str) -> bool {
     const EXACT: &[(&str, &str)] = &[
         ("claude.ai", "/api/mcp/auth_callback"),
@@ -95,6 +114,8 @@ fn is_allowed_https_callback(host: &str, path: &str) -> bool {
         ("platform.muse.ai", "/oauth/credential-test/callback"),
         ("www.cursor.com", "/agents/mcp/oauth/callback"),
         ("cursor.com", "/agents/mcp/oauth/callback"),
+        ("vscode.dev", "/redirect"),
+        ("insiders.vscode.dev", "/redirect"),
     ];
     if EXACT.contains(&(host, path)) {
         return true;
@@ -105,14 +126,11 @@ fn is_allowed_https_callback(host: &str, path: &str) -> bool {
     is_allowed_google_callback(host, path) || is_allowed_muse_callback(host, path)
 }
 
-/// Check whether `raw` matches the allowlisted AI client OAuth callbacks (Claude, `ChatGPT`, Gemini, Grok, Meta Muse, Cursor, or RFC 8252 loopback).
+/// Check whether `raw` matches the allowlisted AI client OAuth callbacks (Claude, `ChatGPT`, Gemini, Grok, Meta Muse, Cursor, VS Code, or RFC 8252 loopback).
 pub fn is_allowed_known_redirect_uri(raw: &str, allow_loopback: bool) -> bool {
-    let Ok(parsed) = Url::parse(raw) else {
+    let Some(parsed) = parse_clean_url(raw) else {
         return false;
     };
-    if !is_clean_redirect_url(&parsed) {
-        return false;
-    }
     match parsed.scheme() {
         "https" if parsed.port().is_none() => {
             is_allowed_https_callback(parsed.host_str().unwrap_or(""), parsed.path())
@@ -122,26 +140,21 @@ pub fn is_allowed_known_redirect_uri(raw: &str, allow_loopback: bool) -> bool {
     }
 }
 
-/// Check whether `raw` is a trusted Client ID Metadata Document (CIMD) URL for Claude or Meta Muse.
+/// Check whether `raw` is a trusted Client ID Metadata Document (CIMD) URL for Claude, Meta Muse, `OpenCode`, or VS Code.
 pub fn is_trusted_cimd_url(raw: &str) -> bool {
-    let Ok(parsed) = Url::parse(raw) else {
+    let Some(parsed) = parse_clean_url(raw).filter(|u| u.scheme() == "https" && u.port().is_none())
+    else {
         return false;
     };
-    parsed.scheme() == "https"
-        && parsed.query().is_none()
-        && parsed.fragment().is_none()
-        && parsed.username().is_empty()
-        && parsed.password().is_none()
-        && match parsed.host_str() {
-            Some("claude.ai" | "claude.com") => parsed.path().starts_with("/api/oauth/"),
-            Some("muse.ai" | "agent.meta.ai" | "platform.muse.ai" | "muse.meta.ai") => {
-                parsed.path().starts_with("/poppy/")
-                    || parsed.path().starts_with("/oauth/")
-                    || parsed.path().starts_with("/api/oauth/")
-                    || parsed.path().starts_with("/.well-known/")
-            }
-            _ => false,
-        }
+    let host = parsed.host_str().unwrap_or("");
+    let path = parsed.path();
+    if EXACT_TRUSTED_CIMD.contains(&(host, path)) {
+        return true;
+    }
+    if matches!(host, "claude.ai" | "claude.com") && path.starts_with("/api/oauth/") {
+        return true;
+    }
+    is_trusted_muse_cimd(host, path)
 }
 
 /// Check whether `candidate_url` is an HTTPS URL with the same host and port as `base_url`.
@@ -170,11 +183,29 @@ pub fn canonical_cimd_fetch_url(client_id: &str) -> &str {
 
 /// Infer a clean default client display name from a CIMD `client_id` URL.
 pub fn default_cimd_client_name(client_id: &str) -> &'static str {
-    if client_id.contains("muse.ai") || client_id.contains("meta.ai") {
-        "Meta Muse"
-    } else {
-        "Claude"
+    let host = Url::parse(client_id)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    match host.as_deref() {
+        Some("opencode.ai") => "OpenCode",
+        Some("vscode.dev" | "insiders.vscode.dev") => "Visual Studio Code",
+        Some(h) if h.contains("muse.ai") || h.contains("meta.ai") => "Meta Muse",
+        _ => "Claude",
     }
+}
+
+/// Match a requested OAuth `redirect_uri` against a registered URI, allowing any loopback port per RFC 8252 section 7.3.
+pub fn redirect_uri_matches_registered(registered: &str, requested: &str) -> bool {
+    if registered == requested {
+        return true;
+    }
+    let (Some(reg), Some(req)) = (
+        parse_loopback_http(registered),
+        parse_loopback_http(requested),
+    ) else {
+        return false;
+    };
+    (reg.host_str(), reg.path(), reg.query()) == (req.host_str(), req.path(), req.query())
 }
 
 /// Build RFC 9728 Protected Resource Metadata JSON for `{public_url}{resource_path}`.
@@ -313,7 +344,7 @@ pub fn llms_txt(app_name: &str, public_url: &str, scopes: &[&str], cimd_supporte
     let scope_line = scopes.join(" ");
     let (cimd_line, discovery_phrase) = if cimd_supported {
         (
-            "- Client ID Metadata Documents (CIMD): supported (including Claude and Meta Muse)\n",
+            "- Client ID Metadata Documents (CIMD): supported (including Claude, Meta Muse, OpenCode, and VS Code)\n",
             "OAuth discovery/CIMD or dynamic client registration",
         )
     } else {
@@ -337,6 +368,15 @@ pub fn llms_txt(app_name: &str, public_url: &str, scopes: &[&str], cimd_supporte
 
 fn is_loopback_host(host: Option<&str>) -> bool {
     matches!(host, Some("127.0.0.1" | "localhost" | "::1" | "[::1]"))
+}
+
+fn parse_loopback_http(raw: &str) -> Option<Url> {
+    let parsed = Url::parse(raw).ok()?;
+    let clean = parsed.scheme() == "http"
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.fragment().is_none();
+    (clean && is_loopback_host(parsed.host_str())).then_some(parsed)
 }
 
 #[cfg(test)]
@@ -374,6 +414,8 @@ mod tests {
             "https://agent.meta.ai/api/hatch/oauth/callback",
             "https://platform.muse.ai/oauth/credential-test/callback",
             "https://www.cursor.com/agents/mcp/oauth/callback",
+            "https://vscode.dev/redirect",
+            "https://insiders.vscode.dev/redirect",
             "http://127.0.0.1:41234/callback",
             "http://localhost:8787/callback",
             "http://[::1]:9876/callback",
@@ -422,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn trusted_cimd_urls_cover_claude_and_muse() {
+    fn trusted_cimd_urls_cover_claude_muse_opencode_and_vscode() {
         assert!(is_trusted_cimd_url(
             "https://claude.ai/api/oauth/mcp-oauth-client-metadata"
         ));
@@ -434,6 +476,35 @@ mod tests {
         assert!(is_trusted_cimd_url(
             "https://platform.muse.ai/oauth/client-metadata.json"
         ));
+        assert!(is_trusted_cimd_url(
+            "https://opencode.ai/oauth/opencode/client.json"
+        ));
+        assert!(is_trusted_cimd_url(
+            "https://vscode.dev/oauth/client-metadata.json"
+        ));
+        assert!(is_trusted_cimd_url(
+            "https://insiders.vscode.dev/oauth/client-metadata.json"
+        ));
+        assert_eq!(
+            default_cimd_client_name("https://opencode.ai/oauth/opencode/client.json"),
+            "OpenCode"
+        );
+        assert_eq!(
+            default_cimd_client_name("https://vscode.dev/oauth/client-metadata.json"),
+            "Visual Studio Code"
+        );
+        assert_eq!(
+            default_cimd_client_name("https://insiders.vscode.dev/oauth/client-metadata.json"),
+            "Visual Studio Code"
+        );
+        assert_eq!(
+            default_cimd_client_name("https://muse.ai/poppy/agent.json"),
+            "Meta Muse"
+        );
+        assert_eq!(
+            default_cimd_client_name("https://claude.ai/api/oauth/mcp-oauth-client-metadata"),
+            "Claude"
+        );
         assert_eq!(
             canonical_cimd_fetch_url("https://agent.meta.ai/oauth/client.json"),
             "https://muse.ai/oauth/client.json"
@@ -446,8 +517,56 @@ mod tests {
             "https://user@muse.ai/poppy/agent.json"
         ));
         assert!(!is_trusted_cimd_url("https://:pw@muse.ai/poppy/agent.json"));
+        assert!(!is_trusted_cimd_url("https://opencode.ai/oauth/other.json"));
+        assert!(!is_trusted_cimd_url(
+            "https://vscode.dev:8443/oauth/client-metadata.json"
+        ));
         assert!(!is_trusted_cimd_url(
             "https://evil.example/oauth/client.json"
+        ));
+    }
+
+    #[test]
+    fn redirect_uri_matching_allows_rfc8252_loopback_ports() {
+        assert!(redirect_uri_matches_registered(
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:41234/callback"
+        ));
+        assert!(redirect_uri_matches_registered(
+            "http://127.0.0.1:33418/",
+            "http://127.0.0.1:50123/"
+        ));
+        assert!(redirect_uri_matches_registered(
+            "http://localhost/callback",
+            "http://localhost:8787/callback"
+        ));
+        assert!(redirect_uri_matches_registered(
+            "http://[::1]/callback",
+            "http://[::1]:9876/callback"
+        ));
+        assert!(redirect_uri_matches_registered(
+            "https://vscode.dev/redirect",
+            "https://vscode.dev/redirect"
+        ));
+        assert!(!redirect_uri_matches_registered(
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:41234/other"
+        ));
+        assert!(!redirect_uri_matches_registered(
+            "http://127.0.0.1/callback",
+            "http://localhost:41234/callback"
+        ));
+        assert!(!redirect_uri_matches_registered(
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:41234/callback?evil=1"
+        ));
+        assert!(!redirect_uri_matches_registered(
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:41234/callback#frag"
+        ));
+        assert!(!redirect_uri_matches_registered(
+            "https://vscode.dev/redirect",
+            "https://vscode.dev:8443/redirect"
         ));
     }
 
