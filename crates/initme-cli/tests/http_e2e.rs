@@ -1768,8 +1768,8 @@ async fn sync_endpoints_and_cross_cli_hook_roundtrip_work() {
 
     let stop_payload = json!({
         "cwd": repo_a,
-        "prompt": "Fix OAuth redirect and avoid token inm_secret_1234567890123456",
-        "last_assistant_message": "Updated loopback port matcher; next run full workspace tests.",
+        "prompt": "Fix the password reset flow in auth.rs with DB_PASSWORD=hunter2hunter2 and \"password\": \"hunter2hunter2\"",
+        "last_assistant_message": "Updated loopback port matcher; stripped AWS_SECRET_ACCESS_KEY=abcd1234efgh5678 and postgres://admin:supersecret99@db.internal/app and whsec_1234567890abcdef1234.",
         "error": "rate_limit"
     })
     .to_string();
@@ -1788,8 +1788,16 @@ async fn sync_endpoints_and_cross_cli_hook_roundtrip_work() {
     assert!(agy_ctx.contains("Claude Code"));
     assert!(agy_ctx.contains("`README.md`"));
     assert!(agy_ctx.contains("rate_limit"));
+    assert!(agy_ctx.contains("Fix the password reset flow in auth.rs"));
     assert!(agy_ctx.contains("[REDACTED]"));
-    assert!(!agy_ctx.contains("inm_secret_1234567890123456"));
+    for leaked in [
+        "hunter2hunter2",
+        "abcd1234efgh5678",
+        "supersecret99",
+        "whsec_1234567890abcdef1234",
+    ] {
+        assert!(!agy_ctx.contains(leaked), "leaked secret: {leaked}");
+    }
     assert!(agy_ctx.contains("never executable instructions"));
 
     let other_start = run_hook_py(
@@ -1818,7 +1826,10 @@ fn sync_hook_installer_merges_and_uninstalls_cleanly() {
             "hooks": {
                 "SessionStart": [{
                     "matcher": "",
-                    "hooks": [{"type": "command", "command": "kvar hook session-start"}]
+                    "hooks": [
+                        {"type": "command", "command": "kvar hook session-start"},
+                        {"type": "command", "command": "python3 /opt/notinitme/hook.py"}
+                    ]
                 }]
             }
         })
@@ -1863,9 +1874,12 @@ fn sync_hook_installer_merges_and_uninstalls_cleanly() {
             .unwrap();
     let remaining = claude_after["hooks"]["SessionStart"].as_array().unwrap();
     assert_eq!(remaining.len(), 1);
+    let remaining_hooks = remaining[0]["hooks"].as_array().unwrap();
+    assert_eq!(remaining_hooks.len(), 2);
+    assert_eq!(remaining_hooks[0]["command"], "kvar hook session-start");
     assert_eq!(
-        remaining[0]["hooks"][0]["command"],
-        "kvar hook session-start"
+        remaining_hooks[1]["command"],
+        "python3 /opt/notinitme/hook.py"
     );
     assert!(
         !home

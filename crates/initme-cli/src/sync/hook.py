@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import datetime
 import hashlib
 import json
@@ -18,16 +20,18 @@ JSON_HARNESSES = (
     ("Claude Code (~/.claude/settings.json)", ".claude", "settings.json", "claude", (("SessionStart", "session-start", 5), ("Stop", "stop", 5), ("StopFailure", "stop", 5))),
     ("Codex (~/.codex/hooks.json — run /hooks in Codex once to trust)", ".codex", "hooks.json", "codex", (("SessionStart", "session-start", 5), ("Stop", "stop", 5), ("SessionEnd", "stop", 5))),
 )
-HOOK_MARKER = "initme/hook.py"
+HOOK_MARKER_RE = re.compile(r"(?:^|[/\\])initme[/\\]hook\.py(?=$|[\s'\"])")
+CASE_INSENSITIVE_GIT_HOSTS = ("github.com", "gitlab.com", "bitbucket.org")
 MAX_TRANSCRIPT_TAIL = 262_144
 MAX_INJECT_CHARS = 3_500
 
 SECRET_PATTERNS = [
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
     re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{12,}", re.IGNORECASE),
-    re.compile(r"\b(?:inm_|sk-[A-Za-z0-9_-]*|ghp_|gho_|ghu_|github_pat_|AKIA|xox[baprs]-|re_)[A-Za-z0-9._-]{10,}"),
+    re.compile(r"\b(?:inm_|brd_|sk-[A-Za-z0-9_-]*|sk_live_|rk_live_|whsec_|gh[pousr]_|github_pat_|A[KS]IA|xox[baprs]-|xai-|AIza|npm_|pypi-|hf_|SG\.|re_)[A-Za-z0-9._-]{10,}"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
-    re.compile(r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token)\s*[:=]\s*['\"]?[^\s'\",;]{6,}"),
+    re.compile(r"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?)://[^/\s:@]+:[^/\s@]{6,}@[^\s'\"`)>]+"),
+    re.compile(r"(?i)(?<![A-Za-z0-9])[A-Za-z0-9_-]{0,64}?(?:password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|(?:access|refresh|auth)[_-]?token)[A-Za-z0-9_-]{0,32}['\"]?\s*[:=]\s*['\"]?[^\s'\",;]{6,}"),
     re.compile(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b"),
     re.compile(r"\b(?:4\d{3}|5[1-5]\d{2}|3[47]\d{2}|6011)[ -]?\d{4}[ -]?\d{4}[ -]?\d{3,4}\b"),
 ]
@@ -192,7 +196,9 @@ def normalize_remote_identity(remote: str) -> tuple[str, str] | None:
     if len(parts) < 2:
         return None
     repo = sanitize_slug(parts[-1])
-    identity = cleaned.lower()
+    host = parts[0].lower()
+    rest = [p.lower() for p in parts[1:]] if host in CASE_INSENSITIVE_GIT_HOSTS else parts[1:]
+    identity = "/".join([host, *rest])
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     return (f"{repo}-{digest[:6]}", digest[:16]) if repo else None
 
@@ -590,7 +596,7 @@ def is_initme_command(entry: object, hook_path: str) -> bool:
     if not isinstance(entry, dict):
         return False
     cmd = entry.get("command")
-    return isinstance(cmd, str) and (HOOK_MARKER in cmd or hook_path in cmd)
+    return isinstance(cmd, str) and (bool(HOOK_MARKER_RE.search(cmd)) or hook_path in cmd)
 
 
 def strip_initme_from_group(entry: object, hook_path: str) -> object | None:

@@ -85,8 +85,9 @@ fn is_allowed_muse_callback(host: &str, path: &str) -> bool {
         && PREFIXES.iter().any(|p| path.starts_with(p))
 }
 
-fn is_clean_https_url(parsed: &Url) -> bool {
-    parsed.scheme() == "https" && parsed.port().is_none() && is_clean_redirect_url(parsed)
+fn parse_clean_url(raw: &str) -> Option<Url> {
+    let parsed = Url::parse(raw).ok()?;
+    is_clean_redirect_url(&parsed).then_some(parsed)
 }
 
 const EXACT_TRUSTED_CIMD: &[(&str, &str)] = &[
@@ -127,12 +128,9 @@ fn is_allowed_https_callback(host: &str, path: &str) -> bool {
 
 /// Check whether `raw` matches the allowlisted AI client OAuth callbacks (Claude, `ChatGPT`, Gemini, Grok, Meta Muse, Cursor, VS Code, or RFC 8252 loopback).
 pub fn is_allowed_known_redirect_uri(raw: &str, allow_loopback: bool) -> bool {
-    let Ok(parsed) = Url::parse(raw) else {
+    let Some(parsed) = parse_clean_url(raw) else {
         return false;
     };
-    if !is_clean_redirect_url(&parsed) {
-        return false;
-    }
     match parsed.scheme() {
         "https" if parsed.port().is_none() => {
             is_allowed_https_callback(parsed.host_str().unwrap_or(""), parsed.path())
@@ -144,12 +142,10 @@ pub fn is_allowed_known_redirect_uri(raw: &str, allow_loopback: bool) -> bool {
 
 /// Check whether `raw` is a trusted Client ID Metadata Document (CIMD) URL for Claude, Meta Muse, `OpenCode`, or VS Code.
 pub fn is_trusted_cimd_url(raw: &str) -> bool {
-    let Ok(parsed) = Url::parse(raw) else {
+    let Some(parsed) = parse_clean_url(raw).filter(|u| u.scheme() == "https" && u.port().is_none())
+    else {
         return false;
     };
-    if !is_clean_https_url(&parsed) {
-        return false;
-    }
     let host = parsed.host_str().unwrap_or("");
     let path = parsed.path();
     if EXACT_TRUSTED_CIMD.contains(&(host, path)) {
