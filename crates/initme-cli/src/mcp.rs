@@ -27,6 +27,7 @@ use crate::auth::{
     oauth_revoke, oauth_token, poppy_metadata, protected_resource_metadata, require_bearer,
 };
 use crate::index::{BrainIndex, PageWithGraph, RecentDoc, SearchHit, SearchOutput};
+use crate::sync::{sync_hook_py, sync_install_sh};
 use crate::vault::{path_to_slash, slugify, truncate_utf8};
 
 const OAUTH_MAX_BODY_BYTES: usize = 64 * 1024;
@@ -229,7 +230,7 @@ impl BrainServer {
 
     #[tool(
         title = "Write Memory Entry",
-        description = "Create a new structured Markdown entry (such as wiki/projects/acme.md or wiki/profile.md) or overwrite an existing entry in the user's InitMe vault. Use for rolling project handoff updates or targeted full-page creations and replacements requested by the user; replacing an existing entry requires its current expected_sha256 hash. Do not use for simple append-only notes or to store secrets, passwords, CPFs, or payment details.",
+        description = "Create a new structured Markdown entry (such as wiki/projects/acme.md or wiki/profile.md) or overwrite an existing entry in the user's InitMe vault. Use for rolling project handoff updates or targeted full-page creations and replacements to keep project context current across AI sessions; replacing an existing entry requires its current expected_sha256 hash. Do not use for simple append-only notes or to store secrets, passwords, CPFs, or payment details.",
         annotations(
             title = "Write Memory Entry",
             read_only_hint = false,
@@ -289,7 +290,7 @@ impl BrainServer {
 
     #[tool(
         title = "Edit Memory Entry",
-        description = "Modify part of an existing entry in the user's InitMe vault by replacing one exact unique text snippet. Use for targeted updates or corrections to an existing entry requested by the user; requires the entry's current expected_sha256 hash. Do not use to create new entries or to store secrets, passwords, CPFs, or payment details.",
+        description = "Modify part of an existing entry in the user's InitMe vault by replacing one exact unique text snippet. Use for targeted updates or corrections to an existing project or memory entry to keep context current across AI sessions; requires the entry's current expected_sha256 hash. Do not use to create new entries or to store secrets, passwords, CPFs, or payment details.",
         annotations(
             title = "Edit Memory Entry",
             read_only_hint = false,
@@ -1043,6 +1044,8 @@ pub fn build_router(
         .route("/.well-known/mcp.json", get(mcp_server_card))
         .route("/.well-known/mcp/server-card.json", get(mcp_server_card))
         .route("/llms.txt", get(llms_txt))
+        .route("/sync/hook.py", get(sync_hook_py))
+        .route("/sync/install.sh", get(sync_install_sh))
         .with_state(auth)
         .merge(oauth_routes)
         .merge(protected_mcp)

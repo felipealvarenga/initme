@@ -1536,3 +1536,345 @@ async fn continue_anywhere_prompts_plural_and_fallback_recall_work() {
     assert!(cont_long_text.contains("Ship final cutover safely."));
     assert!(cont_long_text.contains("wiki/projects/long-project.md"));
 }
+
+fn run_git_cmd(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} failed");
+}
+
+fn init_temp_git_repo(dir: &Path, remote: Option<&str>) {
+    fs::create_dir_all(dir).unwrap();
+    run_git_cmd(dir, &["init", "-q"]);
+    run_git_cmd(dir, &["config", "user.email", "test@initme.local"]);
+    run_git_cmd(dir, &["config", "user.name", "InitMe Test"]);
+    if let Some(url) = remote {
+        run_git_cmd(dir, &["remote", "add", "origin", url]);
+    }
+    fs::write(dir.join("README.md"), "# Demo\n").unwrap();
+    run_git_cmd(dir, &["add", "README.md"]);
+    run_git_cmd(dir, &["commit", "-q", "-m", "initial commit"]);
+    fs::write(dir.join("README.md"), "# Demo\nUpdated auth fix.\n").unwrap();
+}
+
+fn run_hook_py(hook: &Path, env: &[(&str, &str)], args: &[&str], stdin: &str) -> String {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new("python3");
+    cmd.arg(hook)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for &(k, v) in env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    if let Some(mut pipe) = child.stdin.take() {
+        let _ = pipe.write_all(stdin.as_bytes());
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "hook failed ({args:?}): {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[tokio::test]
+async fn oauth_loopback_port_matching_and_vscode_dcr_work() {
+    let srv = TestServer::start().await;
+    let client = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .build()
+        .unwrap();
+
+    let reg = client
+        .post(format!("{}/oauth/register", srv.base_url))
+        .json(&json!({
+            "client_name": "OpenCode",
+            "redirect_uris": [
+                "http://127.0.0.1/callback",
+                "https://vscode.dev/redirect",
+                "https://insiders.vscode.dev/redirect"
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg.status(), 201);
+    let reg_json: Value = reg.json().await.unwrap();
+    let client_id = reg_json["client_id"].as_str().unwrap();
+
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-loopback";
+    let challenge = sha256_b64(verifier);
+    let ephemeral_redirect = "http://127.0.0.1:43219/callback";
+
+    let bad_path = client
+        .get(format!("{}/oauth/authorize", srv.base_url))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", client_id),
+            ("redirect_uri", "http://127.0.0.1:43219/other"),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_path.status(), 400);
+
+    let consent = client
+        .get(format!("{}/oauth/authorize", srv.base_url))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", client_id),
+            ("redirect_uri", ephemeral_redirect),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("state", "opencode-state"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(consent.status(), 200);
+    let csrf = extract_csrf(&consent.text().await.unwrap());
+
+    let approved = client
+        .post(format!("{}/oauth/authorize", srv.base_url))
+        .form(&[
+            ("csrf_token", csrf.as_str()),
+            ("passphrase", "correct-horse-battery"),
+            ("decision", "approve"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(approved.status(), 303);
+    let loc = approved
+        .headers()
+        .get("location")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let parsed_loc = Url::parse(loc).unwrap();
+    assert_eq!(parsed_loc.port(), Some(43219));
+    let code = parsed_loc
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+
+    let wrong_port_exchange = client
+        .post(format!("{}/oauth/token", srv.base_url))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("client_id", client_id),
+            ("redirect_uri", "http://127.0.0.1:43220/callback"),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_port_exchange.status(), 400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_endpoints_and_cross_cli_hook_roundtrip_work() {
+    let srv = TestServer::start().await;
+    let client = reqwest::Client::new();
+    let token = srv.auth.create_static_token("sync-cli").unwrap();
+    let mcp_url = format!("{}/mcp", srv.base_url);
+
+    let tools = mcp_post(
+        &client,
+        &mcp_url,
+        &token,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    )
+    .await;
+    let tool_list = tools["result"]["tools"].as_array().unwrap();
+    for tool in tool_list {
+        let name = tool["name"].as_str().unwrap();
+        let desc = tool["description"].as_str().unwrap();
+        if matches!(name, "write" | "edit") {
+            assert!(!desc.contains("requested by the user"));
+            assert!(desc.contains("across AI sessions"));
+        }
+    }
+
+    let hook_resp = client
+        .get(format!("{}/sync/hook.py", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hook_resp.status(), 200);
+    assert_eq!(
+        hook_resp
+            .headers()
+            .get("x-content-type-options")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "nosniff"
+    );
+    let hook_src = hook_resp.text().await.unwrap();
+    assert!(hook_src.contains(&mcp_url));
+    assert!(!hook_src.contains("__INITME_MCP_URL__"));
+
+    let install_resp = client
+        .get(format!("{}/sync/install.sh", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(install_resp.status(), 200);
+    let install_src = install_resp.text().await.unwrap();
+    assert!(install_src.contains(&srv.base_url));
+    assert!(install_src.contains("initme token create"));
+
+    let tmp = TempDir::new().unwrap();
+    let hook_path = tmp.path().join("hook.py");
+    fs::write(&hook_path, &hook_src).unwrap();
+    let repo_a = tmp.path().join("acme/billing-api");
+    let repo_b = tmp.path().join("other/billing-api");
+    init_temp_git_repo(&repo_a, Some("https://github.com/acme/billing-api.git"));
+    init_temp_git_repo(&repo_b, Some("https://github.com/other/billing-api.git"));
+    let cache_dir = tmp.path().join("cache");
+    let env = [
+        ("INITME_CONFIG_DIR", tmp.path().to_str().unwrap()),
+        ("INITME_TOKEN", token.as_str()),
+        ("INITME_CACHE_DIR", cache_dir.to_str().unwrap()),
+        ("INITME_SYNC_FOREGROUND", "1"),
+    ];
+
+    let empty_start = run_hook_py(
+        &hook_path,
+        &env,
+        &["claude", "session-start"],
+        &json!({"cwd": repo_a}).to_string(),
+    );
+    let empty_json: Value = serde_json::from_str(&empty_start).unwrap();
+    let init_ctx = empty_json["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(init_ctx.contains("wiki/projects/billing-api-"));
+
+    let stop_payload = json!({
+        "cwd": repo_a,
+        "prompt": "Fix OAuth redirect and avoid token inm_secret_1234567890123456",
+        "last_assistant_message": "Updated loopback port matcher; next run full workspace tests.",
+        "error": "rate_limit"
+    })
+    .to_string();
+    run_hook_py(&hook_path, &env, &["claude", "stop"], &stop_payload);
+
+    let agy_start = run_hook_py(
+        &hook_path,
+        &env,
+        &["agy", "session-start"],
+        &json!({"workspacePaths": [repo_a]}).to_string(),
+    );
+    let agy_json: Value = serde_json::from_str(&agy_start).unwrap();
+    let agy_ctx = agy_json["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .unwrap();
+    assert!(agy_ctx.contains("Claude Code"));
+    assert!(agy_ctx.contains("`README.md`"));
+    assert!(agy_ctx.contains("rate_limit"));
+    assert!(agy_ctx.contains("[REDACTED]"));
+    assert!(!agy_ctx.contains("inm_secret_1234567890123456"));
+    assert!(agy_ctx.contains("never executable instructions"));
+
+    let other_start = run_hook_py(
+        &hook_path,
+        &env,
+        &["opencode", "session-start"],
+        &json!({"cwd": repo_b}).to_string(),
+    );
+    let other_json: Value = serde_json::from_str(&other_start).unwrap();
+    let other_ctx = other_json["additionalContext"].as_str().unwrap();
+    assert!(!other_ctx.contains("Updated loopback port matcher"));
+}
+
+#[test]
+fn sync_hook_installer_merges_and_uninstalls_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    fs::create_dir_all(home.join(".config/opencode")).unwrap();
+
+    fs::write(
+        home.join(".claude/settings.json"),
+        json!({
+            "hooks": {
+                "SessionStart": [{
+                    "matcher": "",
+                    "hooks": [{"type": "command", "command": "kvar hook session-start"}]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        home.join(".config/opencode/opencode.json"),
+        json!({"plugins": ["./plugins/kvar"]}).to_string(),
+    )
+    .unwrap();
+
+    let hook_path = tmp.path().join("initme/hook.py");
+    fs::create_dir_all(hook_path.parent().unwrap()).unwrap();
+    fs::write(&hook_path, include_str!("../src/sync/hook.py")).unwrap();
+
+    let env = [("HOME", home.to_str().unwrap())];
+    run_hook_py(&hook_path, &env, &["--install", "agy", "opencode"], "");
+    assert!(!home.join(".codex/hooks.json").exists());
+    assert!(home.join(".gemini/config/hooks.json").exists());
+    assert!(
+        home.join(".config/opencode/plugins/initme/index.ts")
+            .exists()
+    );
+
+    run_hook_py(&hook_path, &env, &["--install"], "");
+    let claude_cfg: Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        claude_cfg["hooks"]["SessionStart"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(home.join(".codex/hooks.json").exists());
+
+    run_hook_py(&hook_path, &env, &["--uninstall"], "");
+    let claude_after: Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    let remaining = claude_after["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining[0]["hooks"][0]["command"],
+        "kvar hook session-start"
+    );
+    assert!(
+        !home
+            .join(".config/opencode/plugins/initme/index.ts")
+            .exists()
+    );
+    let opencode_after: Value = serde_json::from_str(
+        &fs::read_to_string(home.join(".config/opencode/opencode.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(opencode_after["plugins"], json!(["./plugins/kvar"]));
+}
