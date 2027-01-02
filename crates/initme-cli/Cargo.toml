@@ -38,7 +38,7 @@ rmcp = { version = "3.13", features = [
   "transport-io",
   "schemars",
 ] }
-rpassword = "7.5"
+rpassword = "8.0"
 rusqlite = { version = "0.44", features = ["bundled"] }
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
